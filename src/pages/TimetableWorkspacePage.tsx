@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   CopyPlus,
   History,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../services/api.ts';
+import { ConstraintSolverAssistant } from '../components/ConstraintSolverAssistant.tsx';
 import {
   TimetableGrid,
   type GridEditorOptions,
@@ -84,6 +86,9 @@ export function TimetableWorkspacePage() {
   const [aiSectionId, setAiSectionId] = useState<number>(0);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [alternatives, setAlternatives] = useState<GeneratedAlternative[]>([]);
+
+  // AI Constraint Solver Assistant modal
+  const [solverOpen, setSolverOpen] = useState(false);
 
   const loadWorkspaceList = useCallback(async () => {
     const [tRes, rRes] = await Promise.all([
@@ -331,6 +336,22 @@ export function TimetableWorkspacePage() {
 
           <button
             type="button"
+            disabled={!detail}
+            onClick={() => setSolverOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-[#142B4A] bg-white text-[#142B4A] rounded-md hover:bg-[#F5F7FA] disabled:opacity-50"
+          >
+            <Bot className="w-3.5 h-3.5 text-[#168C88]" />
+            <span>AI Solver Assistant</span>
+            {detail &&
+              detail.validation.hardConflicts.length + detail.validation.softWarnings.length > 0 && (
+                <span className="ml-0.5 px-1.5 py-0.5 text-[10px] font-mono tabular-nums font-bold rounded bg-[#FEF3F2] text-[#B42318]">
+                  {detail.validation.hardConflicts.length + detail.validation.softWarnings.length}
+                </span>
+              )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setAiOpen(true);
               setAlternatives([]);
@@ -458,9 +479,22 @@ export function TimetableWorkspacePage() {
           {/* Bottom Panels: Validation Diagnostics & Version History */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 no-print">
             <div className="bg-white border border-[#E4E7EC] rounded-lg p-4 space-y-3">
-              <h2 className="text-sm font-semibold text-[#142B4A]">
-                Constraint Validation Report
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[#142B4A]">
+                  Constraint Validation Report
+                </h2>
+                {(detail.validation.hardConflicts.length > 0 ||
+                  detail.validation.softWarnings.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => setSolverOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-[#168C88] border border-[#168C88]/30 bg-[#F0FDFB] rounded-md hover:bg-[#CCFBF1]"
+                  >
+                    <Bot className="w-3.5 h-3.5" />
+                    <span>Auto-Resolve with AI Solver</span>
+                  </button>
+                )}
+              </div>
               {detail.validation.hardConflicts.length === 0 ? (
                 <div className="p-3 rounded-md bg-[#ECFDF3] border border-[#ABEFC6] flex items-center gap-2 text-xs text-[#027A48]">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -675,6 +709,23 @@ export function TimetableWorkspacePage() {
             </div>
           </div>
         </div>
+      )}
+      {/* AI Constraint Solver Assistant Modal */}
+      {detail && (
+        <ConstraintSolverAssistant
+          open={solverOpen}
+          onClose={() => setSolverOpen(false)}
+          versionId={detail.version.id}
+          versionTitle={detail.version.title}
+          sectionName={detail.version.sectionName}
+          studentCount={detail.version.studentCount}
+          editable={isEditable}
+          draftEntries={draftEntries}
+          onApplyResolved={(nextEntries, summaryText) => {
+            handleEntriesChange(nextEntries);
+            setBanner({ type: 'ok', text: summaryText });
+          }}
+        />
       )}
     </div>
   );

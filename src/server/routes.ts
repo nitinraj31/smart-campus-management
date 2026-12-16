@@ -33,6 +33,7 @@ import {
   buildRoomUtilizationHeatmap,
   selectLatestActiveVersionIds,
 } from '../domain/roomUtilizationHeatmap.ts';
+import { solveAndRepairTimetable } from '../domain/solverAssistant.ts';
 import type {
   ApprovalAction,
   DayOfWeek,
@@ -46,8 +47,10 @@ import {
   signDemoToken,
   type AuthRequest,
 } from '../middleware/auth.ts';
+import { generateSolverAdvisory } from './geminiSolverService.ts';
 import { ensureSeedData } from './seed.ts';
 import {
+  buildSchedulerContextForSection,
   generateForSection,
   validateEntriesForVersion,
 } from './timetableService.ts';
@@ -1311,6 +1314,154 @@ apiRouter.put(
     } catch (err) {
       console.error('Manual timetable save failed:', err);
       res.status(500).json({ error: 'Unable to save timetable edits.' });
+    }
+  },
+);
+
+// AI-Powered Constraint Solver Assistant (Heuristic Repair + Gemini Advisory)
+apiRouter.post(
+  '/timetables/:id/solver-assist',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const versionId = Number(req.params.id);
+      const [version] = await db
+        .select()
+        .from(timetableVersions)
+        .where(eq(timetableVersions.id, versionId))
+        .limit(1);
+
+      if (!version) {
+        res.status(404).json({ error: 'Timetable version not found.' });
+        return;
+      }
+
+      if (
+        req.authUser!.roleCode === 'DEPT_COORDINATOR' &&
+        version.departmentId !== req.authUser!.departmentId
+      ) {
+        res.status(403).json({ error: 'Access restricted to your assigned department.' });
+        return;
+      }
+
+      const [ctx, allSubj, allFac, allRooms, allLabs] = await Promise.all([
+        buildSchedulerContextForSection(version.sectionId, versionId),
+        db.select().from(subjects),
+        db.select().from(faculty),
+        db.select().from(classrooms),
+        db.select().from(laboratories),
+      ]);
+
+      const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+      const facMap = new Map(allFac.map((f) => [f.id, f]));
+      const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+      const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+      let sourceEntries: ScheduleEntryCandidate[];
+      if (Array.isArray(req.body?.entries)) {
+        sourceEntries = req.body.entries.map((e: ScheduleEntryCandidate) => ({
+          dayOfWeek: e.dayOfWeek,
+          slotNumber: Number(e.slotNumber),
+          durationSlots: Number(e.durationSlots || 1),
+          subjectId: e.subjectId ? Number(e.subjectId) : null,
+          subjectCode: e.subjectId ? subjMap.get(Number(e.subjectId))?.code : e.subjectCode ?? 'EVENT',
+          subjectName: e.subjectId
+            ? subjMap.get(Number(e.subjectId))?.name
+            : e.subjectName ?? e.notes ?? 'Fixed Event',
+          facultyId: e.facultyId ? Number(e.facultyId) : null,
+          facultyName: e.facultyId ? facMap.get(Number(e.facultyId))?.fullName : e.facultyName ?? '',
+          classroomId: e.classroomId ? Number(e.classroomId) : null,
+          classroomCode: e.classroomId ? roomMap.get(Number(e.classroomId))?.roomNumber : undefined,
+          laboratoryId: e.laboratoryId ? Number(e.laboratoryId) : null,
+          laboratoryCode: e.laboratoryId ? labMap.get(Number(e.laboratoryId))?.labCode : undefined,
+          entryType: e.entryType || 'THEORY',
+          isLocked: Boolean(e.isLocked),
+          notes: String(e.notes || ''),
+        }));
+      } else {
+        const dbEntries = await db
+          .select()
+          .from(timetableEntries)
+          .where(eq(timetableEntries.timetableVersionId, versionId));
+        sourceEntries = dbEntries.map((e) => ({
+          dayOfWeek: e.dayOfWeek as DayOfWeek,
+          slotNumber: e.slotNumber,
+          durationSlots: e.durationSlots,
+          subjectId: e.subjectId,
+          subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : 'EVENT',
+          subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : e.notes || 'Fixed Event',
+          facultyId: e.facultyId,
+          facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+          classroomId: e.classroomId,
+          classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber : undefined,
+          laboratoryId: e.laboratoryId,
+          laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode : undefined,
+          entryType: e.entryType as ScheduleEntryCandidate['entryType'],
+          isLocked: e.isLocked,
+          notes: e.notes,
+        }));
+      }
+
+      const mode = String(req.body?.mode || 'full') as 'heuristic' | 'advisory' | 'full';
+      const solverResult = solveAndRepairTimetable(sourceEntries, ctx);
+      const enrichedEntries = solverResult.resolvedEntries.map((e) => ({
+        ...e,
+        subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? e.subjectCode ?? '' : 'EVENT',
+        subjectName: e.subjectId
+          ? subjMap.get(e.subjectId)?.name ?? e.subjectName ?? ''
+          : e.notes || 'Fixed Event',
+        subjectCategory: e.subjectId
+          ? subjMap.get(e.subjectId)?.category ?? 'CORE'
+          : 'FIXED',
+        facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? e.facultyName ?? '' : '',
+        classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? e.classroomCode ?? '' : '',
+        laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? e.laboratoryCode ?? '' : '',
+        sectionName: ctx.sectionName,
+      }));
+
+      if (mode === 'heuristic') {
+        await recordAudit(req, 'AI_SOLVER_ASSISTANT_RUN', 'timetable_version', versionId, {
+          sectionName: ctx.sectionName,
+          beforeHardConflicts: solverResult.stats.beforeHardConflicts,
+          afterHardConflicts: solverResult.stats.afterHardConflicts,
+          repairsProposed: solverResult.repairActions.length,
+        });
+        res.json({
+          ...solverResult,
+          resolvedEntries: enrichedEntries,
+          aiAdvisory: null,
+        });
+        return;
+      }
+
+      const aiAdvisory = await generateSolverAdvisory(
+        ctx.sectionName,
+        ctx.studentCount,
+        solverResult,
+      );
+
+      if (mode === 'advisory') {
+        res.json({ aiAdvisory });
+        return;
+      }
+
+      await recordAudit(req, 'AI_SOLVER_ASSISTANT_RUN', 'timetable_version', versionId, {
+        sectionName: ctx.sectionName,
+        beforeHardConflicts: solverResult.stats.beforeHardConflicts,
+        afterHardConflicts: solverResult.stats.afterHardConflicts,
+        repairsProposed: solverResult.repairActions.length,
+        geminiAvailable: aiAdvisory.available,
+      });
+
+      res.json({
+        ...solverResult,
+        resolvedEntries: enrichedEntries,
+        aiAdvisory,
+      });
+    } catch (err) {
+      console.error('Constraint solver assistant failed:', err);
+      res.status(500).json({ error: 'Unable to run constraint optimization solver.' });
     }
   },
 );
