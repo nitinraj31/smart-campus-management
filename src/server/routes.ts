@@ -1,0 +1,2252 @@
+import crypto from 'node:crypto';
+import express, { type Request, type Response } from 'express';
+import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import {
+  academicCalendar,
+  academicYears,
+  approvalRecords,
+  auditLogs,
+  classrooms,
+  departments,
+  faculty,
+  facultyAvailability,
+  facultySubjects,
+  institutions,
+  laboratories,
+  notifications,
+  roles,
+  sections,
+  semesters,
+  students,
+  subjects,
+  timeSlots,
+  timetableEntries,
+  timetableSubmissions,
+  timetableVersions,
+  userRoleAssignments,
+  users,
+} from '../db/schema.ts';
+import { evaluateApprovalTransition, STAGE_LABELS } from '../domain/approvalStateMachine.ts';
+import { computeConflictMatrix } from '../domain/conflictMatrix.ts';
+import type {
+  ApprovalAction,
+  DayOfWeek,
+  RoleCode,
+  ScheduleEntryCandidate,
+  TimetableStatus,
+} from '../domain/types.ts';
+import {
+  requireAuth,
+  requireRoles,
+  signDemoToken,
+  type AuthRequest,
+} from '../middleware/auth.ts';
+import { ensureSeedData } from './seed.ts';
+import {
+  generateForSection,
+  validateEntriesForVersion,
+} from './timetableService.ts';
+
+export const apiRouter = express.Router();
+
+apiRouter.use(async (_req, res, next) => {
+  try {
+    await ensureSeedData();
+    next();
+  } catch (err) {
+    console.error('Database initialization failed:', err);
+    res.status(500).json({ error: 'Database unavailable. Please try again shortly.' });
+  }
+});
+
+async function recordAudit(
+  req: AuthRequest,
+  action: string,
+  entityType: string,
+  entityId: string | number,
+  details: Record<string, unknown> = {},
+) {
+  if (!req.authUser) return;
+  await db.insert(auditLogs).values({
+    actorUserId: req.authUser.id,
+    actorEmail: req.authUser.email,
+    actorRole: req.authUser.roleCode,
+    action,
+    entityType,
+    entityId: String(entityId),
+    details,
+    ipAddress: req.ip ?? 'internal',
+  });
+}
+
+async function notifyRoleRecipients(
+  roleCode: RoleCode,
+  departmentId: number | null,
+  title: string,
+  message: string,
+  category: string,
+  relatedVersionId?: number,
+) {
+  const rows = await db
+    .select({
+      userId: userRoleAssignments.userId,
+      deptId: userRoleAssignments.departmentId,
+    })
+    .from(userRoleAssignments)
+    .innerJoin(roles, eq(userRoleAssignments.roleId, roles.id))
+    .where(eq(roles.code, roleCode));
+
+  const targetUserIds = new Set<number>();
+  for (const row of rows) {
+    if (departmentId === null || row.deptId === null || row.deptId === departmentId) {
+      targetUserIds.add(row.userId);
+    }
+  }
+
+  for (const uid of targetUserIds) {
+    await db.insert(notifications).values({
+      recipientUserId: uid,
+      title,
+      message,
+      category,
+      relatedVersionId: relatedVersionId ?? null,
+      emailDispatched: true,
+    });
+  }
+}
+
+// Public endpoint listing institutional demo personas (names/roles only, no credentials)
+apiRouter.get('/auth/demo-accounts', async (_req: Request, res: Response) => {
+  try {
+    const rows = await db
+      .select({
+        uid: users.uid,
+        email: users.email,
+        fullName: users.fullName,
+        designation: users.designation,
+        roleCode: roles.code,
+        roleName: roles.name,
+        hierarchyLevel: roles.hierarchyLevel,
+        departmentCode: departments.code,
+        departmentName: departments.name,
+      })
+      .from(users)
+      .innerJoin(userRoleAssignments, eq(users.id, userRoleAssignments.userId))
+      .innerJoin(roles, eq(userRoleAssignments.roleId, roles.id))
+      .leftJoin(departments, eq(userRoleAssignments.departmentId, departments.id))
+      .where(eq(users.isDemo, true))
+      .orderBy(roles.hierarchyLevel);
+
+    res.json({ accounts: rows });
+  } catch (err) {
+    console.error('Failed to list demo accounts:', err);
+    res.status(500).json({ error: 'Unable to load institutional accounts.' });
+  }
+});
+
+// Institutional preview sign-in (issues server-signed HMAC Bearer token for seeded demo users only)
+apiRouter.post('/auth/demo-login', async (req: Request, res: Response) => {
+  try {
+    const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (!uid) {
+      res.status(400).json({ error: 'Account identifier is required.' });
+      return;
+    }
+
+    const found = await db
+      .select()
+      .from(users)
+      .where(and(eq(users.uid, uid), eq(users.isDemo, true), eq(users.isActive, true)))
+      .limit(1);
+
+    if (!found[0]) {
+      res.status(404).json({ error: 'Institutional account not found.' });
+      return;
+    }
+
+    const token = signDemoToken(found[0].uid, found[0].email);
+    res.json({ token });
+  } catch (err) {
+    console.error('Demo login failed:', err);
+    res.status(500).json({ error: 'Sign-in failed.' });
+  }
+});
+
+// Verified session context
+apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const [[inst], activeYears, unreadNotifs] = await Promise.all([
+      db.select().from(institutions).limit(1),
+      db
+        .select()
+        .from(academicYears)
+        .where(eq(academicYears.isActive, true))
+        .limit(1),
+      db
+        .select()
+        .from(notifications)
+        .where(and(eq(notifications.recipientUserId, u.id), eq(notifications.isRead, false))),
+    ]);
+
+    res.json({
+      user: u,
+      institution: inst ?? null,
+      activeAcademicYear: activeYears[0] ?? null,
+      unreadNotifications: unreadNotifs.length,
+    });
+  } catch (err) {
+    console.error('Failed to load session:', err);
+    res.status(500).json({ error: 'Failed to load user session.' });
+  }
+});
+
+// Role-tailored Dashboard Summary
+apiRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const [allDepts, allFac, allSubj, allSecs, allRooms, allLabs, allVersions, allEntries] =
+      await Promise.all([
+        db.select().from(departments),
+        db.select().from(faculty),
+        db.select().from(subjects),
+        db.select().from(sections),
+        db.select().from(classrooms),
+        db.select().from(laboratories),
+        db.select().from(timetableVersions).orderBy(desc(timetableVersions.updatedAt)),
+        db.select().from(timetableEntries),
+      ]);
+
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+
+    // Cross-department / cross-section conflict scan on latest active version per section
+    const latestPerSection = new Map<number, (typeof allVersions)[number]>();
+    for (const v of [...allVersions].sort((a, b) => b.versionNumber - a.versionNumber)) {
+      if (v.status === 'REJECTED' || v.status === 'SUPERSEDED') continue;
+      if (!latestPerSection.has(v.sectionId)) {
+        latestPerSection.set(v.sectionId, v);
+      }
+    }
+    const activeVersions = Array.from(latestPerSection.values());
+    const activeIds = new Set(activeVersions.map((v) => v.id));
+    const verById = new Map(activeVersions.map((v) => [v.id, v]));
+
+    const facSlots = new Map<string, Array<{ versionId: number; sectionName: string; deptCode: string }>>();
+    const roomSlots = new Map<string, Array<{ versionId: number; sectionName: string; deptCode: string }>>();
+    const labSlots = new Map<string, Array<{ versionId: number; sectionName: string; deptCode: string }>>();
+
+    for (const entry of allEntries) {
+      if (!activeIds.has(entry.timetableVersionId)) continue;
+      const ver = verById.get(entry.timetableVersionId)!;
+      const secName = secMap.get(ver.sectionId)?.name ?? `Sec #${ver.sectionId}`;
+      const deptCode = deptMap.get(ver.departmentId)?.code ?? '';
+
+      for (let d = 0; d < (entry.durationSlots || 1); d++) {
+        const slot = entry.slotNumber + d;
+        if (entry.facultyId) {
+          const k = `${entry.facultyId}:${entry.dayOfWeek}:${slot}`;
+          const arr = facSlots.get(k) ?? [];
+          arr.push({ versionId: ver.id, sectionName: secName, deptCode });
+          facSlots.set(k, arr);
+        }
+        if (entry.classroomId) {
+          const k = `${entry.classroomId}:${entry.dayOfWeek}:${slot}`;
+          const arr = roomSlots.get(k) ?? [];
+          arr.push({ versionId: ver.id, sectionName: secName, deptCode });
+          roomSlots.set(k, arr);
+        }
+        if (entry.laboratoryId) {
+          const k = `${entry.laboratoryId}:${entry.dayOfWeek}:${slot}`;
+          const arr = labSlots.get(k) ?? [];
+          arr.push({ versionId: ver.id, sectionName: secName, deptCode });
+          labSlots.set(k, arr);
+        }
+      }
+    }
+
+    const crossConflicts: Array<{ type: string; key: string; sections: string[] }> = [];
+    for (const [k, list] of facSlots.entries()) {
+      if (list.length > 1) {
+        crossConflicts.push({ type: 'Faculty', key: k, sections: list.map((x) => x.sectionName) });
+      }
+    }
+    for (const [k, list] of roomSlots.entries()) {
+      if (list.length > 1) {
+        crossConflicts.push({ type: 'Classroom', key: k, sections: list.map((x) => x.sectionName) });
+      }
+    }
+    for (const [k, list] of labSlots.entries()) {
+      if (list.length > 1) {
+        crossConflicts.push({ type: 'Laboratory', key: k, sections: list.map((x) => x.sectionName) });
+      }
+    }
+
+    const isDeptScoped = u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD';
+    const scopedVersions = isDeptScoped && u.departmentId
+      ? allVersions.filter((v) => v.departmentId === u.departmentId)
+      : allVersions;
+
+    const enrichedVersions = scopedVersions.map((v) => ({
+      ...v,
+      departmentCode: deptMap.get(v.departmentId)?.code ?? '',
+      departmentName: deptMap.get(v.departmentId)?.name ?? '',
+      sectionName: secMap.get(v.sectionId)?.name ?? '',
+    }));
+
+    const deptSummaries = allDepts.map((d) => {
+      const dVersions = allVersions.filter((v) => v.departmentId === d.id && v.status !== 'SUPERSEDED');
+      const published = dVersions.filter((v) => v.status === 'PUBLISHED').length;
+      const inReview = dVersions.filter((v) =>
+        ['SUBMITTED_TO_INSTITUTE', 'INSTITUTE_REVIEW', 'FORWARDED_TO_HOD', 'HOD_REVIEW', 'FORWARDED_TO_DEAN', 'DEAN_REVIEW', 'FORWARDED_TO_PRINCIPAL', 'PRINCIPAL_REVIEW', 'APPROVED'].includes(v.status),
+      ).length;
+      const drafts = dVersions.filter((v) =>
+        ['DRAFT', 'RETURNED_FOR_CORRECTION', 'REJECTED'].includes(v.status),
+      ).length;
+      return {
+        id: d.id,
+        code: d.code,
+        name: d.name,
+        headName: d.headName,
+        sectionsCount: allSecs.filter((s) => s.departmentId === d.id).length,
+        facultyCount: allFac.filter((f) => f.departmentId === d.id).length,
+        subjectsCount: allSubj.filter((s) => s.departmentId === d.id).length,
+        published,
+        inReview,
+        drafts,
+        avgQuality:
+          dVersions.length > 0
+            ? Math.round(dVersions.reduce((acc, cur) => acc + cur.qualityScore, 0) / dVersions.length)
+            : 0,
+      };
+    });
+
+    const facWorkloads = allFac
+      .filter((f) => (!isDeptScoped || !u.departmentId ? true : f.departmentId === u.departmentId))
+      .map((f) => {
+        const hrs = allEntries
+          .filter((e) => e.facultyId === f.id && activeIds.has(e.timetableVersionId))
+          .reduce((acc, e) => acc + (e.durationSlots || 1), 0);
+        return {
+          id: f.id,
+          name: f.fullName,
+          designation: f.designation,
+          departmentCode: deptMap.get(f.departmentId)?.code ?? '',
+          assignedHours: hrs,
+          maxWeeklyHours: f.maxWeeklyHours,
+          utilizationPct: Math.round((hrs / Math.max(1, f.maxWeeklyHours)) * 100),
+        };
+      });
+
+    res.json({
+      roleCode: u.roleCode,
+      metrics: {
+        departmentsCount: allDepts.length,
+        facultyCount: isDeptScoped && u.departmentId
+          ? allFac.filter((f) => f.departmentId === u.departmentId).length
+          : allFac.length,
+        subjectsCount: isDeptScoped && u.departmentId
+          ? allSubj.filter((s) => s.departmentId === u.departmentId).length
+          : allSubj.length,
+        sectionsCount: isDeptScoped && u.departmentId
+          ? allSecs.filter((s) => s.departmentId === u.departmentId).length
+          : allSecs.length,
+        classroomsCount: allRooms.length,
+        laboratoriesCount: allLabs.length,
+        sharedResourcesCount:
+          allRooms.filter((r) => r.isShared).length + allLabs.filter((l) => l.isShared).length,
+        crossDepartmentConflicts: crossConflicts.length,
+        publishedCount: allVersions.filter((v) => v.status === 'PUBLISHED').length,
+      },
+      versions: enrichedVersions,
+      deptSummaries,
+      facultyWorkloads: facWorkloads,
+      crossConflicts,
+    });
+  } catch (err) {
+    console.error('Dashboard load failed:', err);
+    res.status(500).json({ error: 'Unable to load dashboard analytics.' });
+  }
+});
+
+// Master Institutional & Academic Resources
+apiRouter.get('/resources', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const [
+      [inst],
+      allDepts,
+      allYears,
+      allSems,
+      allSecs,
+      allFac,
+      allSubj,
+      allFacSubj,
+      allAvail,
+      allRooms,
+      allLabs,
+      allSlots,
+      allCalendar,
+    ] = await Promise.all([
+      db.select().from(institutions).limit(1),
+      db.select().from(departments),
+      db.select().from(academicYears),
+      db.select().from(semesters),
+      db.select().from(sections),
+      db.select().from(faculty),
+      db.select().from(subjects),
+      db.select().from(facultySubjects),
+      db.select().from(facultyAvailability),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(timeSlots),
+      db.select().from(academicCalendar),
+    ]);
+
+    const isDeptScoped = u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD';
+    const deptFilter = isDeptScoped && u.departmentId ? u.departmentId : null;
+
+    res.json({
+      institution: inst ?? null,
+      departments: deptFilter ? allDepts.filter((d) => d.id === deptFilter) : allDepts,
+      allDepartments: allDepts,
+      academicYears: allYears,
+      semesters: deptFilter ? allSems.filter((s) => s.departmentId === deptFilter) : allSems,
+      sections: deptFilter ? allSecs.filter((s) => s.departmentId === deptFilter) : allSecs,
+      faculty: deptFilter ? allFac.filter((f) => f.departmentId === deptFilter) : allFac,
+      allFaculty: allFac,
+      subjects: deptFilter ? allSubj.filter((s) => s.departmentId === deptFilter) : allSubj,
+      facultySubjects: allFacSubj,
+      facultyAvailability: allAvail,
+      classrooms: allRooms,
+      laboratories: allLabs,
+      timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+      academicCalendar: allCalendar,
+    });
+  } catch (err) {
+    console.error('Failed to load institutional resources:', err);
+    res.status(500).json({ error: 'Unable to fetch institutional resources.' });
+  }
+});
+
+// Department CRUD
+apiRouter.post(
+  '/departments',
+  requireAuth,
+  requireRoles('INSTITUTE_COORDINATOR', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { code, name, building, headName } = req.body ?? {};
+      if (!code || !name || !building || !headName) {
+        res.status(400).json({ error: 'Code, name, building, and head name are required.' });
+        return;
+      }
+      const [inst] = await db.select().from(institutions).limit(1);
+      const [created] = await db
+        .insert(departments)
+        .values({
+          institutionId: inst.id,
+          code: String(code).trim().toUpperCase(),
+          name: String(name).trim(),
+          building: String(building).trim(),
+          headName: String(headName).trim(),
+        })
+        .returning();
+      await recordAudit(req, 'DEPARTMENT_CREATED', 'department', created.id, { code: created.code });
+      res.status(201).json({ department: created });
+    } catch (err) {
+      console.error('Department creation failed:', err);
+      res.status(500).json({ error: 'Unable to create department. Code may already exist.' });
+    }
+  },
+);
+
+// Academic Year CRUD
+apiRouter.post(
+  '/academic-years',
+  requireAuth,
+  requireRoles('INSTITUTE_COORDINATOR', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { name, term, startDate, endDate, isActive } = req.body ?? {};
+      if (!name || !term || !startDate || !endDate) {
+        res.status(400).json({ error: 'Academic year name, term, start date, and end date are required.' });
+        return;
+      }
+      const [inst] = await db.select().from(institutions).limit(1);
+      if (isActive) {
+        await db.update(academicYears).set({ isActive: false });
+      }
+      const [created] = await db
+        .insert(academicYears)
+        .values({
+          institutionId: inst.id,
+          name: String(name).trim(),
+          term: String(term).trim(),
+          startDate: String(startDate).trim(),
+          endDate: String(endDate).trim(),
+          isActive: Boolean(isActive),
+        })
+        .returning();
+      await recordAudit(req, 'ACADEMIC_YEAR_CREATED', 'academic_year', created.id, { name: created.name });
+      res.status(201).json({ academicYear: created });
+    } catch (err) {
+      console.error('Academic year creation failed:', err);
+      res.status(500).json({ error: 'Unable to create academic year.' });
+    }
+  },
+);
+
+// Section Creation
+apiRouter.post(
+  '/sections',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const { departmentId, semesterNumber, name, studentCount, advisorName, batchYear } = req.body ?? {};
+      const targetDeptId = Number(departmentId || u.departmentId);
+      if ((u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && targetDeptId !== u.departmentId) {
+        res.status(403).json({ error: 'Cannot create sections outside your assigned department.' });
+        return;
+      }
+      if (!targetDeptId || !semesterNumber || !name || !studentCount) {
+        res.status(400).json({ error: 'Department, semester, section name, and student count are required.' });
+        return;
+      }
+      const [activeYear] = await db.select().from(academicYears).where(eq(academicYears.isActive, true)).limit(1);
+      let [sem] = await db
+        .select()
+        .from(semesters)
+        .where(and(eq(semesters.departmentId, targetDeptId), eq(semesters.number, Number(semesterNumber))))
+        .limit(1);
+
+      if (!sem) {
+        const [newSem] = await db
+          .insert(semesters)
+          .values({
+            academicYearId: activeYear.id,
+            departmentId: targetDeptId,
+            number: Number(semesterNumber),
+            name: `Semester ${semesterNumber}`,
+            isActive: true,
+          })
+          .returning();
+        sem = newSem;
+      }
+
+      const [created] = await db
+        .insert(sections)
+        .values({
+          semesterId: sem.id,
+          departmentId: targetDeptId,
+          name: String(name).trim().toUpperCase(),
+          studentCount: Number(studentCount),
+          advisorName: String(advisorName || 'Faculty Advisor').trim(),
+          batchYear: String(batchYear || '2026').trim(),
+        })
+        .returning();
+
+      await recordAudit(req, 'SECTION_CREATED', 'section', created.id, { name: created.name });
+      res.status(201).json({ section: created, semester: sem });
+    } catch (err) {
+      console.error('Section creation failed:', err);
+      res.status(500).json({ error: 'Unable to create section.' });
+    }
+  },
+);
+
+// Faculty CRUD & Availability
+apiRouter.post(
+  '/faculty',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const { employeeCode, fullName, email, designation, departmentId, maxWeeklyHours, maxDailyHours, specialization } = req.body ?? {};
+      const targetDeptId = Number(departmentId || u.departmentId);
+      if ((u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && targetDeptId !== u.departmentId) {
+        res.status(403).json({ error: 'Cannot register faculty outside your department.' });
+        return;
+      }
+      if (!employeeCode || !fullName || !email || !targetDeptId) {
+        res.status(400).json({ error: 'Employee code, full name, email, and department are required.' });
+        return;
+      }
+      const [created] = await db
+        .insert(faculty)
+        .values({
+          employeeCode: String(employeeCode).trim().toUpperCase(),
+          fullName: String(fullName).trim(),
+          email: String(email).trim().toLowerCase(),
+          designation: String(designation || 'Assistant Professor').trim(),
+          departmentId: targetDeptId,
+          maxWeeklyHours: Number(maxWeeklyHours || 16),
+          maxDailyHours: Number(maxDailyHours || 4),
+          specialization: String(specialization || '').trim(),
+        })
+        .returning();
+
+      await recordAudit(req, 'FACULTY_ADDED', 'faculty', created.id, { employeeCode: created.employeeCode });
+      res.status(201).json({ faculty: created });
+    } catch (err) {
+      console.error('Faculty creation failed:', err);
+      res.status(500).json({ error: 'Unable to create faculty record. Email or employee code may exist.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/faculty/:id/availability',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL', 'FACULTY'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const facultyId = Number(req.params.id);
+      const { dayOfWeek, slotNumber, isAvailable, reason } = req.body ?? {};
+      if (!facultyId || !dayOfWeek || !slotNumber) {
+        res.status(400).json({ error: 'Faculty ID, day of week, and slot number are required.' });
+        return;
+      }
+      const [fac] = await db.select().from(faculty).where(eq(faculty.id, facultyId)).limit(1);
+      if (!fac) {
+        res.status(404).json({ error: 'Faculty member not found.' });
+        return;
+      }
+      if (
+        (req.authUser!.roleCode === 'DEPT_COORDINATOR' || req.authUser!.roleCode === 'HOD') &&
+        fac.departmentId !== req.authUser!.departmentId
+      ) {
+        res.status(403).json({ error: 'Cannot update availability for another department.' });
+        return;
+      }
+      if (req.authUser!.roleCode === 'FACULTY' && req.authUser!.facultyId !== facultyId) {
+        res.status(403).json({ error: 'Faculty can only update their own availability.' });
+        return;
+      }
+
+      const [saved] = await db
+        .insert(facultyAvailability)
+        .values({
+          facultyId,
+          dayOfWeek: String(dayOfWeek),
+          slotNumber: Number(slotNumber),
+          isAvailable: Boolean(isAvailable),
+          reason: String(reason || ''),
+        })
+        .onConflictDoUpdate({
+          target: [facultyAvailability.facultyId, facultyAvailability.dayOfWeek, facultyAvailability.slotNumber],
+          set: { isAvailable: Boolean(isAvailable), reason: String(reason || '') },
+        })
+        .returning();
+
+      res.json({ availability: saved });
+    } catch (err) {
+      console.error('Availability update failed:', err);
+      res.status(500).json({ error: 'Unable to update faculty availability.' });
+    }
+  },
+);
+
+// Subject CRUD & Faculty Allocation
+apiRouter.post(
+  '/subjects',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const {
+        departmentId,
+        semesterNumber,
+        code,
+        name,
+        category,
+        subjectType,
+        lectureHoursPerWeek,
+        practicalHoursPerWeek,
+        practicalBlockDuration,
+        credits,
+        requiredLabType,
+      } = req.body ?? {};
+      const targetDeptId = Number(departmentId || u.departmentId);
+      if ((u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && targetDeptId !== u.departmentId) {
+        res.status(403).json({ error: 'Cannot create subjects outside your department.' });
+        return;
+      }
+      if (!code || !name || !targetDeptId || !semesterNumber) {
+        res.status(400).json({ error: 'Subject code, name, department, and semester are required.' });
+        return;
+      }
+      const [created] = await db
+        .insert(subjects)
+        .values({
+          departmentId: targetDeptId,
+          semesterNumber: Number(semesterNumber),
+          code: String(code).trim().toUpperCase(),
+          name: String(name).trim(),
+          category: String(category || 'CORE'),
+          subjectType: String(subjectType || 'THEORY'),
+          lectureHoursPerWeek: Number(lectureHoursPerWeek ?? 3),
+          practicalHoursPerWeek: Number(practicalHoursPerWeek ?? 0),
+          practicalBlockDuration: Number(practicalBlockDuration ?? 2),
+          credits: Number(credits ?? 3),
+          requiredLabType: requiredLabType ? String(requiredLabType) : null,
+        })
+        .returning();
+
+      await recordAudit(req, 'SUBJECT_CREATED', 'subject', created.id, { code: created.code });
+      res.status(201).json({ subject: created });
+    } catch (err) {
+      console.error('Subject creation failed:', err);
+      res.status(500).json({ error: 'Unable to create subject. Code may already exist.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/faculty-subjects',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { facultyId, subjectId, sectionId } = req.body ?? {};
+      if (!facultyId || !subjectId) {
+        res.status(400).json({ error: 'Faculty and subject are required.' });
+        return;
+      }
+      const [subj] = await db.select().from(subjects).where(eq(subjects.id, Number(subjectId))).limit(1);
+      if (!subj) {
+        res.status(404).json({ error: 'Subject not found.' });
+        return;
+      }
+      if (
+        (req.authUser!.roleCode === 'DEPT_COORDINATOR' || req.authUser!.roleCode === 'HOD') &&
+        subj.departmentId !== req.authUser!.departmentId
+      ) {
+        res.status(403).json({ error: 'Cannot assign faculty to another department subject.' });
+        return;
+      }
+      const [created] = await db
+        .insert(facultySubjects)
+        .values({
+          facultyId: Number(facultyId),
+          subjectId: Number(subjectId),
+          sectionId: sectionId ? Number(sectionId) : null,
+          isPrimary: true,
+        })
+        .onConflictDoNothing()
+        .returning();
+      res.status(201).json({ assignment: created ?? { facultyId, subjectId, sectionId } });
+    } catch (err) {
+      console.error('Faculty-subject allocation failed:', err);
+      res.status(500).json({ error: 'Unable to assign faculty to subject.' });
+    }
+  },
+);
+
+// Classrooms & Laboratories CRUD
+apiRouter.post(
+  '/classrooms',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { roomNumber, building, floor, capacity, roomType, departmentId, isShared } = req.body ?? {};
+      if (!roomNumber || !building || !capacity) {
+        res.status(400).json({ error: 'Room number, building, and capacity are required.' });
+        return;
+      }
+      const [inst] = await db.select().from(institutions).limit(1);
+      const [created] = await db
+        .insert(classrooms)
+        .values({
+          institutionId: inst.id,
+          departmentId: isShared ? null : departmentId ? Number(departmentId) : req.authUser!.departmentId,
+          roomNumber: String(roomNumber).trim().toUpperCase(),
+          building: String(building).trim(),
+          floor: Number(floor || 1),
+          capacity: Number(capacity),
+          roomType: String(roomType || 'LECTURE_HALL'),
+          hasProjector: true,
+          isShared: Boolean(isShared),
+        })
+        .returning();
+      await recordAudit(req, 'CLASSROOM_CREATED', 'classroom', created.id, { roomNumber: created.roomNumber });
+      res.status(201).json({ classroom: created });
+    } catch (err) {
+      console.error('Classroom creation failed:', err);
+      res.status(500).json({ error: 'Unable to create classroom.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/laboratories',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { labCode, name, building, capacity, labType, departmentId, isShared, equipmentSummary } = req.body ?? {};
+      if (!labCode || !name || !building || !capacity) {
+        res.status(400).json({ error: 'Lab code, name, building, and capacity are required.' });
+        return;
+      }
+      const [inst] = await db.select().from(institutions).limit(1);
+      const [created] = await db
+        .insert(laboratories)
+        .values({
+          institutionId: inst.id,
+          departmentId: isShared ? null : departmentId ? Number(departmentId) : req.authUser!.departmentId,
+          labCode: String(labCode).trim().toUpperCase(),
+          name: String(name).trim(),
+          building: String(building).trim(),
+          capacity: Number(capacity),
+          labType: String(labType || 'COMPUTING'),
+          equipmentSummary: String(equipmentSummary || ''),
+          isShared: Boolean(isShared),
+        })
+        .returning();
+      await recordAudit(req, 'LAB_CREATED', 'laboratory', created.id, { labCode: created.labCode });
+      res.status(201).json({ laboratory: created });
+    } catch (err) {
+      console.error('Lab creation failed:', err);
+      res.status(500).json({ error: 'Unable to create laboratory.' });
+    }
+  },
+);
+
+// Academic Calendar Event Creation
+apiRouter.post(
+  '/academic-calendar',
+  requireAuth,
+  requireRoles('INSTITUTE_COORDINATOR', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { title, eventType, eventDate, dayOfWeek, slotNumber, affectsAllDepartments, departmentId, description } =
+        req.body ?? {};
+      if (!title || !eventType || !eventDate) {
+        res.status(400).json({ error: 'Event title, type, and date are required.' });
+        return;
+      }
+      const [activeYear] = await db.select().from(academicYears).where(eq(academicYears.isActive, true)).limit(1);
+      const [created] = await db
+        .insert(academicCalendar)
+        .values({
+          academicYearId: activeYear.id,
+          title: String(title).trim(),
+          eventType: String(eventType),
+          eventDate: String(eventDate),
+          dayOfWeek: dayOfWeek ? String(dayOfWeek) : null,
+          slotNumber: slotNumber ? Number(slotNumber) : null,
+          affectsAllDepartments: affectsAllDepartments !== false,
+          departmentId: departmentId ? Number(departmentId) : null,
+          description: String(description || ''),
+        })
+        .returning();
+      res.status(201).json({ event: created });
+    } catch (err) {
+      console.error('Calendar event creation failed:', err);
+      res.status(500).json({ error: 'Unable to create calendar event.' });
+    }
+  },
+);
+
+// Timetable Listing & Detail
+apiRouter.get('/timetables', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const [allVersions, allDepts, allSecs, allYears, allUsers, allRecordRefs] = await Promise.all([
+      db.select().from(timetableVersions).orderBy(desc(timetableVersions.updatedAt)),
+      db.select().from(departments),
+      db.select().from(sections),
+      db.select().from(academicYears),
+      db.select().from(users),
+      db.select({ timetableVersionId: approvalRecords.timetableVersionId }).from(approvalRecords),
+    ]);
+
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const yearMap = new Map(allYears.map((y) => [y.id, y]));
+    const userMap = new Map(allUsers.map((x) => [x.id, x]));
+    const signOffCountMap = new Map<number, number>();
+    for (const r of allRecordRefs) {
+      signOffCountMap.set(r.timetableVersionId, (signOffCountMap.get(r.timetableVersionId) ?? 0) + 1);
+    }
+
+    let visible = allVersions;
+    if (u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') {
+      visible = visible.filter((v) => v.departmentId === u.departmentId);
+    } else if (u.roleCode === 'FACULTY' || u.roleCode === 'STUDENT') {
+      visible = visible.filter((v) => v.status === 'PUBLISHED');
+    }
+
+    res.json({
+      timetables: visible.map((v) => ({
+        ...v,
+        departmentCode: deptMap.get(v.departmentId)?.code ?? '',
+        departmentName: deptMap.get(v.departmentId)?.name ?? '',
+        sectionName: secMap.get(v.sectionId)?.name ?? '',
+        academicYearName: yearMap.get(v.academicYearId)?.name ?? '',
+        createdByName: userMap.get(v.createdById)?.fullName ?? '',
+        signOffCount: signOffCountMap.get(v.id) ?? 0,
+      })),
+    });
+  } catch (err) {
+    console.error('Failed to list timetables:', err);
+    res.status(500).json({ error: 'Unable to fetch timetables.' });
+  }
+});
+
+apiRouter.get('/timetables/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const versionId = Number(req.params.id);
+    const [version] = await db
+      .select()
+      .from(timetableVersions)
+      .where(eq(timetableVersions.id, versionId))
+      .limit(1);
+
+    if (!version) {
+      res.status(404).json({ error: 'Timetable version not found.' });
+      return;
+    }
+
+    if ((u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && version.departmentId !== u.departmentId) {
+      res.status(403).json({ error: 'Access restricted to your assigned department.' });
+      return;
+    }
+    if ((u.roleCode === 'FACULTY' || u.roleCode === 'STUDENT') && version.status !== 'PUBLISHED') {
+      res.status(403).json({ error: 'Unpublished timetable versions are restricted.' });
+      return;
+    }
+
+    const [
+      entries,
+      allDepts,
+      [sec],
+      [year],
+      allSubj,
+      allFac,
+      allRooms,
+      allLabs,
+      allUsers,
+      allRoles,
+      allAssignments,
+      records,
+      siblings,
+      validation,
+    ] = await Promise.all([
+      db.select().from(timetableEntries).where(eq(timetableEntries.timetableVersionId, versionId)),
+      db.select().from(departments),
+      db.select().from(sections).where(eq(sections.id, version.sectionId)).limit(1),
+      db.select().from(academicYears).where(eq(academicYears.id, version.academicYearId)).limit(1),
+      db.select().from(subjects),
+      db.select().from(faculty),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(users),
+      db.select().from(roles),
+      db.select().from(userRoleAssignments),
+      db
+        .select()
+        .from(approvalRecords)
+        .where(eq(approvalRecords.timetableVersionId, versionId))
+        .orderBy(approvalRecords.createdAt),
+      db
+        .select()
+        .from(timetableVersions)
+        .where(eq(timetableVersions.sectionId, version.sectionId))
+        .orderBy(desc(timetableVersions.versionNumber)),
+      validateEntriesForVersion(versionId),
+    ]);
+
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const dept = deptMap.get(version.departmentId);
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+    const userMap = new Map(allUsers.map((usr) => [usr.id, usr]));
+    const roleMap = new Map(allRoles.map((r) => [r.id, r]));
+
+    const stageAuthorities: Record<
+      string,
+      Array<{
+        fullName: string;
+        email: string;
+        designation: string;
+        departmentCode: string | null;
+      }>
+    > = {
+      DEPARTMENT_COORDINATOR: [],
+      INSTITUTE_COORDINATOR: [],
+      HOD: [],
+      ACADEMIC_DEAN: [],
+      PRINCIPAL: [],
+    };
+
+    const roleToStage: Record<string, string> = {
+      DEPT_COORDINATOR: 'DEPARTMENT_COORDINATOR',
+      INSTITUTE_COORDINATOR: 'INSTITUTE_COORDINATOR',
+      HOD: 'HOD',
+      ACADEMIC_DEAN: 'ACADEMIC_DEAN',
+      PRINCIPAL: 'PRINCIPAL',
+    };
+
+    for (const assignment of allAssignments) {
+      const role = roleMap.get(assignment.roleId);
+      const usr = userMap.get(assignment.userId);
+      if (!role || !usr || !usr.isActive) continue;
+      const stageKey = roleToStage[role.code];
+      if (!stageKey) continue;
+
+      if (role.code === 'DEPT_COORDINATOR' || role.code === 'HOD') {
+        if (assignment.departmentId !== version.departmentId) continue;
+      }
+
+      const list = stageAuthorities[stageKey];
+      if (!list.some((existing) => existing.email === usr.email)) {
+        list.push({
+          fullName: usr.fullName,
+          email: usr.email,
+          designation: usr.designation,
+          departmentCode: assignment.departmentId
+            ? deptMap.get(assignment.departmentId)?.code ?? null
+            : null,
+        });
+      }
+    }
+
+    if (stageAuthorities.HOD.length === 0 && dept?.headName) {
+      stageAuthorities.HOD.push({
+        fullName: dept.headName,
+        email: `hod.${dept.code.toLowerCase()}@niet.edu`,
+        designation: `Head of Department (${dept.code})`,
+        departmentCode: dept.code,
+      });
+    }
+
+    if (stageAuthorities.DEPARTMENT_COORDINATOR.length === 0) {
+      const creator = userMap.get(version.createdById);
+      if (creator) {
+        stageAuthorities.DEPARTMENT_COORDINATOR.push({
+          fullName: creator.fullName,
+          email: creator.email,
+          designation: creator.designation,
+          departmentCode: dept?.code ?? null,
+        });
+      }
+    }
+
+    res.json({
+      version: {
+        ...version,
+        departmentCode: dept?.code ?? '',
+        departmentName: dept?.name ?? '',
+        sectionName: sec?.name ?? '',
+        studentCount: sec?.studentCount ?? 0,
+        academicYearName: year?.name ?? '',
+        createdByName: userMap.get(version.createdById)?.fullName ?? '',
+        signOffCount: records.length,
+      },
+      entries: entries.map((e) => ({
+        ...e,
+        subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : 'EVENT',
+        subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : e.notes || 'Fixed Event',
+        subjectCategory: e.subjectId ? subjMap.get(e.subjectId)?.category ?? 'CORE' : 'FIXED',
+        facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+        classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+        laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+      })),
+      validation,
+      approvalRecords: records.map((r) => ({
+        ...r,
+        stageLabel: STAGE_LABELS[r.stage as keyof typeof STAGE_LABELS] ?? r.stage,
+        actorName: userMap.get(r.actorUserId)?.fullName ?? 'System',
+        actorEmail: userMap.get(r.actorUserId)?.email ?? '',
+      })),
+      stageAuthorities,
+      versionHistory: siblings,
+    });
+  } catch (err) {
+    console.error('Failed to fetch timetable detail:', err);
+    res.status(500).json({ error: 'Unable to load timetable details.' });
+  }
+});
+
+// AI Constraint-Based Timetable Generation
+apiRouter.post(
+  '/timetables/generate',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const sectionId = Number(req.body?.sectionId);
+      const excludeVersionId = req.body?.excludeVersionId ? Number(req.body.excludeVersionId) : undefined;
+      if (!sectionId) {
+        res.status(400).json({ error: 'Section ID is required for timetable generation.' });
+        return;
+      }
+      const [sec] = await db.select().from(sections).where(eq(sections.id, sectionId)).limit(1);
+      if (!sec) {
+        res.status(404).json({ error: 'Section not found.' });
+        return;
+      }
+      if (req.authUser!.roleCode === 'DEPT_COORDINATOR' && sec.departmentId !== req.authUser!.departmentId) {
+        res.status(403).json({ error: 'Department Coordinators can only generate timetables for their assigned department.' });
+        return;
+      }
+
+      const generated = await generateForSection(sectionId, excludeVersionId);
+      await recordAudit(req, 'AI_TIMETABLE_GENERATED', 'section', sectionId, {
+        sectionName: sec.name,
+        alternativesCount: generated.alternatives.length,
+        bestScore: generated.alternatives[0]?.validation.qualityScore ?? 0,
+      });
+
+      res.json(generated);
+    } catch (err) {
+      console.error('AI timetable generation failed:', err);
+      res.status(500).json({ error: 'Failed to generate constraint-based timetable.' });
+    }
+  },
+);
+
+// Persist generated alternative into a draft timetable version
+apiRouter.post(
+  '/timetables/apply-generated',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { sectionId, targetVersionId, title, entries } = req.body ?? {};
+      const secId = Number(sectionId);
+      if (!secId || !Array.isArray(entries)) {
+        res.status(400).json({ error: 'Section ID and generated entries are required.' });
+        return;
+      }
+
+      const [sec] = await db.select().from(sections).where(eq(sections.id, secId)).limit(1);
+      if (!sec) {
+        res.status(404).json({ error: 'Section not found.' });
+        return;
+      }
+      if (req.authUser!.roleCode === 'DEPT_COORDINATOR' && sec.departmentId !== req.authUser!.departmentId) {
+        res.status(403).json({ error: 'Access restricted to your assigned department.' });
+        return;
+      }
+
+      const [sem] = await db.select().from(semesters).where(eq(semesters.id, sec.semesterId)).limit(1);
+      const { alternatives, context } = await generateForSection(secId, targetVersionId ? Number(targetVersionId) : undefined);
+      void alternatives;
+      const { validateTimetable } = await import('../domain/schedulerEngine.ts');
+      const validation = validateTimetable(entries as ScheduleEntryCandidate[], context);
+
+      const savedVersionId = await db.transaction(async (tx) => {
+        let verId: number;
+        if (targetVersionId) {
+          const [existing] = await tx
+            .select()
+            .from(timetableVersions)
+            .where(eq(timetableVersions.id, Number(targetVersionId)))
+            .limit(1);
+          if (!existing) throw new Error('Target version not found.');
+          if (!['DRAFT', 'RETURNED_FOR_CORRECTION', 'REJECTED'].includes(existing.status)) {
+            throw new Error('Approved or in-review versions cannot be overwritten. Create a new version instead.');
+          }
+          verId = existing.id;
+          await tx
+            .update(timetableVersions)
+            .set({
+              qualityScore: validation.qualityScore,
+              conflictCount: validation.hardConflicts.length,
+              hardConstraintsPassed: validation.valid,
+              softScoreBreakdown: validation.breakdown as unknown as Record<string, number>,
+              updatedAt: new Date(),
+            })
+            .where(eq(timetableVersions.id, verId));
+          await tx.delete(timetableEntries).where(eq(timetableEntries.timetableVersionId, verId));
+        } else {
+          const prev = await tx
+            .select()
+            .from(timetableVersions)
+            .where(eq(timetableVersions.sectionId, secId));
+          const nextNum = prev.reduce((m, x) => Math.max(m, x.versionNumber), 0) + 1;
+
+          const [created] = await tx
+            .insert(timetableVersions)
+            .values({
+              academicYearId: sem.academicYearId,
+              departmentId: sec.departmentId,
+              sectionId: secId,
+              versionNumber: nextNum,
+              title: String(title || `${sec.name} · v${nextNum}`),
+              status: 'DRAFT',
+              qualityScore: validation.qualityScore,
+              conflictCount: validation.hardConflicts.length,
+              hardConstraintsPassed: validation.valid,
+              softScoreBreakdown: validation.breakdown as unknown as Record<string, number>,
+              createdById: req.authUser!.id,
+            })
+            .returning();
+          verId = created.id;
+        }
+
+        if (entries.length > 0) {
+          await tx.insert(timetableEntries).values(
+            entries.map((e: ScheduleEntryCandidate) => ({
+              timetableVersionId: verId,
+              dayOfWeek: e.dayOfWeek,
+              slotNumber: Number(e.slotNumber),
+              durationSlots: Number(e.durationSlots || 1),
+              subjectId: e.subjectId ? Number(e.subjectId) : null,
+              facultyId: e.facultyId ? Number(e.facultyId) : null,
+              classroomId: e.classroomId ? Number(e.classroomId) : null,
+              laboratoryId: e.laboratoryId ? Number(e.laboratoryId) : null,
+              entryType: e.entryType,
+              isLocked: Boolean(e.isLocked),
+              notes: String(e.notes || ''),
+            })),
+          );
+        }
+        return verId;
+      });
+
+      await recordAudit(req, 'TIMETABLE_DRAFT_SAVED', 'timetable_version', savedVersionId, {
+        sectionName: sec.name,
+        qualityScore: validation.qualityScore,
+      });
+
+      res.json({ versionId: savedVersionId, validation });
+    } catch (err) {
+      console.error('Failed to save generated timetable:', err);
+      const msg = err instanceof Error ? err.message : 'Unable to save generated timetable.';
+      res.status(400).json({ error: msg });
+    }
+  },
+);
+
+// Manual Timetable Entry Update + Real-time Conflict Revalidation
+apiRouter.put(
+  '/timetables/:id/entries',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const versionId = Number(req.params.id);
+      const entries = req.body?.entries;
+      if (!Array.isArray(entries)) {
+        res.status(400).json({ error: 'Entries array is required.' });
+        return;
+      }
+
+      const [version] = await db
+        .select()
+        .from(timetableVersions)
+        .where(eq(timetableVersions.id, versionId))
+        .limit(1);
+      if (!version) {
+        res.status(404).json({ error: 'Timetable version not found.' });
+        return;
+      }
+      if (req.authUser!.roleCode === 'DEPT_COORDINATOR' && version.departmentId !== req.authUser!.departmentId) {
+        res.status(403).json({ error: 'Access restricted to your assigned department.' });
+        return;
+      }
+      if (!['DRAFT', 'RETURNED_FOR_CORRECTION', 'REJECTED'].includes(version.status)) {
+        res.status(400).json({
+          error: `Timetable in status ${version.status} is locked. Create a new version to make modifications.`,
+        });
+        return;
+      }
+
+      const validation = await validateEntriesForVersion(versionId, entries as ScheduleEntryCandidate[]);
+
+      await db.transaction(async (tx) => {
+        await tx.delete(timetableEntries).where(eq(timetableEntries.timetableVersionId, versionId));
+        if (entries.length > 0) {
+          await tx.insert(timetableEntries).values(
+            entries.map((e: ScheduleEntryCandidate) => ({
+              timetableVersionId: versionId,
+              dayOfWeek: e.dayOfWeek,
+              slotNumber: Number(e.slotNumber),
+              durationSlots: Number(e.durationSlots || 1),
+              subjectId: e.subjectId ? Number(e.subjectId) : null,
+              facultyId: e.facultyId ? Number(e.facultyId) : null,
+              classroomId: e.classroomId ? Number(e.classroomId) : null,
+              laboratoryId: e.laboratoryId ? Number(e.laboratoryId) : null,
+              entryType: e.entryType || 'THEORY',
+              isLocked: Boolean(e.isLocked),
+              notes: String(e.notes || ''),
+            })),
+          );
+        }
+        await tx
+          .update(timetableVersions)
+          .set({
+            qualityScore: validation.qualityScore,
+            conflictCount: validation.hardConflicts.length,
+            hardConstraintsPassed: validation.valid,
+            softScoreBreakdown: validation.breakdown as unknown as Record<string, number>,
+            updatedAt: new Date(),
+          })
+          .where(eq(timetableVersions.id, versionId));
+      });
+
+      await recordAudit(req, 'TIMETABLE_MANUALLY_EDITED', 'timetable_version', versionId, {
+        hardConflicts: validation.hardConflicts.length,
+        qualityScore: validation.qualityScore,
+      });
+
+      res.json({ validation });
+    } catch (err) {
+      console.error('Manual timetable save failed:', err);
+      res.status(500).json({ error: 'Unable to save timetable edits.' });
+    }
+  },
+);
+
+// Create a New Revision Version from an existing version (e.g. modifying an APPROVED/PUBLISHED timetable)
+apiRouter.post(
+  '/timetables/:id/new-version',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const sourceId = Number(req.params.id);
+      const [src] = await db
+        .select()
+        .from(timetableVersions)
+        .where(eq(timetableVersions.id, sourceId))
+        .limit(1);
+      if (!src) {
+        res.status(404).json({ error: 'Source timetable version not found.' });
+        return;
+      }
+      if (req.authUser!.roleCode === 'DEPT_COORDINATOR' && src.departmentId !== req.authUser!.departmentId) {
+        res.status(403).json({ error: 'Access restricted to your assigned department.' });
+        return;
+      }
+
+      const newVer = await db.transaction(async (tx) => {
+        const siblings = await tx
+          .select()
+          .from(timetableVersions)
+          .where(eq(timetableVersions.sectionId, src.sectionId));
+        const nextNum = siblings.reduce((m, s) => Math.max(m, s.versionNumber), 0) + 1;
+
+        const [created] = await tx
+          .insert(timetableVersions)
+          .values({
+            academicYearId: src.academicYearId,
+            departmentId: src.departmentId,
+            sectionId: src.sectionId,
+            versionNumber: nextNum,
+            title: `${src.title.replace(/\s*·\s*v\d+$/i, '')} · v${nextNum}`,
+            status: 'DRAFT',
+            qualityScore: src.qualityScore,
+            conflictCount: src.conflictCount,
+            hardConstraintsPassed: src.hardConstraintsPassed,
+            softScoreBreakdown: src.softScoreBreakdown,
+            parentVersionId: src.id,
+            createdById: req.authUser!.id,
+          })
+          .returning();
+
+        const srcEntries = await tx
+          .select()
+          .from(timetableEntries)
+          .where(eq(timetableEntries.timetableVersionId, src.id));
+        if (srcEntries.length > 0) {
+          await tx.insert(timetableEntries).values(
+            srcEntries.map((e) => ({
+              timetableVersionId: created.id,
+              dayOfWeek: e.dayOfWeek,
+              slotNumber: e.slotNumber,
+              durationSlots: e.durationSlots,
+              subjectId: e.subjectId,
+              facultyId: e.facultyId,
+              classroomId: e.classroomId,
+              laboratoryId: e.laboratoryId,
+              entryType: e.entryType,
+              isLocked: e.isLocked,
+              notes: e.notes,
+            })),
+          );
+        }
+        return created;
+      });
+
+      await recordAudit(req, 'TIMETABLE_VERSION_CLONED', 'timetable_version', newVer.id, {
+        parentVersionId: src.id,
+        versionNumber: newVer.versionNumber,
+      });
+
+      res.status(201).json({ version: newVer });
+    } catch (err) {
+      console.error('Version cloning failed:', err);
+      res.status(500).json({ error: 'Unable to create new timetable version.' });
+    }
+  },
+);
+
+// Five-Level Sequential Approval Transition Endpoint (Transaction-Safe)
+apiRouter.post('/timetables/:id/transition', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const versionId = Number(req.params.id);
+    const action = String(req.body?.action || '') as ApprovalAction;
+    const remarks = String(req.body?.remarks || '').trim();
+
+    const [version] = await db
+      .select()
+      .from(timetableVersions)
+      .where(eq(timetableVersions.id, versionId))
+      .limit(1);
+
+    if (!version) {
+      res.status(404).json({ error: 'Timetable version not found.' });
+      return;
+    }
+
+    // Re-run real conflict validation before submission or forward/approval
+    const validation = await validateEntriesForVersion(versionId);
+
+    const evaluation = evaluateApprovalTransition({
+      currentStatus: version.status as TimetableStatus,
+      action,
+      actorRole: u.roleCode,
+      actorDepartmentId: u.departmentId,
+      targetDepartmentId: version.departmentId,
+      remarks,
+      hardConstraintsPassed: validation.valid,
+      conflictCount: validation.hardConflicts.length,
+    });
+
+    if (!evaluation.allowed || !evaluation.nextStatus || !evaluation.nextStage) {
+      res.status(403).json({ error: evaluation.reason || 'Transition not permitted.' });
+      return;
+    }
+
+    const nextStatus = evaluation.nextStatus;
+    const nextStage = evaluation.nextStage;
+
+    await db.transaction(async (tx) => {
+      // If publishing a new version for a section, supersede any previously PUBLISHED versions for that section
+      if (nextStatus === 'PUBLISHED') {
+        await tx
+          .update(timetableVersions)
+          .set({ status: 'SUPERSEDED', updatedAt: new Date() })
+          .where(
+            and(
+              eq(timetableVersions.sectionId, version.sectionId),
+              eq(timetableVersions.status, 'PUBLISHED'),
+              ne(timetableVersions.id, versionId),
+            ),
+          );
+      }
+
+      await tx
+        .update(timetableVersions)
+        .set({
+          status: nextStatus,
+          qualityScore: validation.qualityScore,
+          conflictCount: validation.hardConflicts.length,
+          hardConstraintsPassed: validation.valid,
+          publishedById: nextStatus === 'PUBLISHED' ? u.id : version.publishedById,
+          publishedAt: nextStatus === 'PUBLISHED' ? new Date() : version.publishedAt,
+          updatedAt: new Date(),
+        })
+        .where(eq(timetableVersions.id, versionId));
+
+      let [sub] = await tx
+        .select()
+        .from(timetableSubmissions)
+        .where(eq(timetableSubmissions.timetableVersionId, versionId))
+        .limit(1);
+
+      if (!sub) {
+        const [createdSub] = await tx
+          .insert(timetableSubmissions)
+          .values({
+            timetableVersionId: versionId,
+            submittedById: u.id,
+            currentStage: nextStage,
+            status: nextStatus,
+            summaryNotes: remarks || `Submitted with quality score ${validation.qualityScore}/100`,
+          })
+          .returning();
+        sub = createdSub;
+      } else {
+        await tx
+          .update(timetableSubmissions)
+          .set({
+            currentStage: nextStage,
+            status: nextStatus,
+            updatedAt: new Date(),
+          })
+          .where(eq(timetableSubmissions.id, sub.id));
+      }
+
+      const sigHash = crypto
+        .createHash('sha256')
+        .update(`${versionId}:${u.id}:${u.roleCode}:${action}:${Date.now()}`)
+        .digest('hex')
+        .slice(0, 24);
+
+      await tx.insert(approvalRecords).values({
+        submissionId: sub.id,
+        timetableVersionId: versionId,
+        stage: nextStage === 'PUBLISHED' ? 'PUBLISHED' : u.roleCode === 'DEPT_COORDINATOR' ? 'DEPARTMENT_COORDINATOR' : u.roleCode === 'INSTITUTE_COORDINATOR' ? 'INSTITUTE_COORDINATOR' : u.roleCode === 'HOD' ? 'HOD' : u.roleCode === 'ACADEMIC_DEAN' ? 'ACADEMIC_DEAN' : 'PRINCIPAL',
+        actorUserId: u.id,
+        actorRoleCode: u.roleCode,
+        action,
+        remarks: remarks || `${action.replace(/_/g, ' ')} verified`,
+        digitalSignatureHash: sigHash,
+      });
+    });
+
+    // Workflow notifications
+    if (nextStatus === 'SUBMITTED_TO_INSTITUTE') {
+      await notifyRoleRecipients(
+        'INSTITUTE_COORDINATOR',
+        null,
+        `New Timetable Submission: ${version.title}`,
+        `${u.fullName} submitted ${version.title} for institutional review.`,
+        'APPROVAL',
+        versionId,
+      );
+    } else if (nextStatus === 'FORWARDED_TO_HOD') {
+      await notifyRoleRecipients(
+        'HOD',
+        version.departmentId,
+        `HOD Verification Required: ${version.title}`,
+        `Institute Coordinator verified ${version.title} and forwarded it for HOD approval.`,
+        'APPROVAL',
+        versionId,
+      );
+    } else if (nextStatus === 'FORWARDED_TO_DEAN') {
+      await notifyRoleRecipients(
+        'ACADEMIC_DEAN',
+        null,
+        `Academic Compliance Review: ${version.title}`,
+        `HOD approved ${version.title} and forwarded it to the Academic Dean.`,
+        'APPROVAL',
+        versionId,
+      );
+    } else if (nextStatus === 'FORWARDED_TO_PRINCIPAL') {
+      await notifyRoleRecipients(
+        'PRINCIPAL',
+        null,
+        `Final Authorization Pending: ${version.title}`,
+        `Academic Dean recommended ${version.title} for Principal sign-off.`,
+        'APPROVAL',
+        versionId,
+      );
+    } else if (nextStatus === 'RETURNED_FOR_CORRECTION' || nextStatus === 'REJECTED') {
+      await notifyRoleRecipients(
+        'DEPT_COORDINATOR',
+        version.departmentId,
+        `${nextStatus === 'REJECTED' ? 'Rejected' : 'Correction Requested'}: ${version.title}`,
+        `${u.fullName}: ${remarks}`,
+        nextStatus === 'REJECTED' ? 'REJECTION' : 'CORRECTION',
+        versionId,
+      );
+    } else if (nextStatus === 'PUBLISHED') {
+      await notifyRoleRecipients(
+        'DEPT_COORDINATOR',
+        version.departmentId,
+        `Published: ${version.title}`,
+        `Principal authorized and published ${version.title}.`,
+        'PUBLICATION',
+        versionId,
+      );
+      await notifyRoleRecipients(
+        'FACULTY',
+        version.departmentId,
+        `Schedule Published: ${version.title}`,
+        `Your official timetable is now live on the Faculty Portal.`,
+        'PUBLICATION',
+        versionId,
+      );
+      await notifyRoleRecipients(
+        'STUDENT',
+        version.departmentId,
+        `Class Timetable Published: ${version.title}`,
+        `Your section timetable has been published by the Principal.`,
+        'PUBLICATION',
+        versionId,
+      );
+    }
+
+    await recordAudit(req, `APPROVAL_${action}`, 'timetable_version', versionId, {
+      fromStatus: version.status,
+      toStatus: nextStatus,
+      remarks,
+    });
+
+    res.json({ status: nextStatus, stage: nextStage });
+  } catch (err) {
+    console.error('Approval transition failed:', err);
+    res.status(500).json({ error: 'Unable to process approval transition.' });
+  }
+});
+
+// Multi-perspective Timetable Grid Explorer (Dept / Semester / Section / Faculty / Classroom / Lab)
+apiRouter.get('/views/grid', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const mode = String(req.query.mode || 'SECTION'); // SECTION | FACULTY | CLASSROOM | LABORATORY | DEPARTMENT | SEMESTER
+    const targetId = Number(req.query.targetId || 0);
+    const publishedOnly =
+      req.query.publishedOnly === 'true' || u.roleCode === 'FACULTY' || u.roleCode === 'STUDENT';
+
+    const allVersions = await db.select().from(timetableVersions);
+    const allSecs = await db.select().from(sections);
+    const allSems = await db.select().from(semesters);
+    const allDepts = await db.select().from(departments);
+    const allSubj = await db.select().from(subjects);
+    const allFac = await db.select().from(faculty);
+    const allRooms = await db.select().from(classrooms);
+    const allLabs = await db.select().from(laboratories);
+    const allSlots = await db.select().from(timeSlots);
+
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const semMap = new Map(allSems.map((s) => [s.id, s]));
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+    // Pick latest non-superseded, non-rejected version per section (or published only)
+    const latestPerSection = new Map<number, typeof allVersions[number]>();
+    for (const v of allVersions.sort((a, b) => b.versionNumber - a.versionNumber)) {
+      if (publishedOnly && v.status !== 'PUBLISHED') continue;
+      if (!publishedOnly && (v.status === 'SUPERSEDED' || v.status === 'REJECTED')) continue;
+      if ((u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && v.departmentId !== u.departmentId) {
+        continue;
+      }
+      if (!latestPerSection.has(v.sectionId)) {
+        latestPerSection.set(v.sectionId, v);
+      }
+    }
+
+    const activeVers = Array.from(latestPerSection.values());
+    const verIds = activeVers.map((v) => v.id);
+    const verMap = new Map(activeVers.map((v) => [v.id, v]));
+
+    const entries =
+      verIds.length > 0
+        ? await db
+            .select()
+            .from(timetableEntries)
+            .where(inArray(timetableEntries.timetableVersionId, verIds))
+        : [];
+
+    const filtered = entries.filter((e) => {
+      const v = verMap.get(e.timetableVersionId);
+      if (!v) return false;
+      if (mode === 'SECTION') return !targetId || v.sectionId === targetId;
+      if (mode === 'DEPARTMENT') return !targetId || v.departmentId === targetId;
+      if (mode === 'SEMESTER') {
+        const sec = secMap.get(v.sectionId);
+        const sem = sec ? semMap.get(sec.semesterId) : undefined;
+        return !targetId || sem?.number === targetId;
+      }
+      if (mode === 'FACULTY') return !targetId || e.facultyId === targetId;
+      if (mode === 'CLASSROOM') return !targetId || e.classroomId === targetId;
+      if (mode === 'LABORATORY') return !targetId || e.laboratoryId === targetId;
+      return true;
+    });
+
+    res.json({
+      timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+      entries: filtered.map((e) => {
+        const v = verMap.get(e.timetableVersionId)!;
+        return {
+          ...e,
+          versionId: v.id,
+          versionStatus: v.status,
+          sectionName: secMap.get(v.sectionId)?.name ?? '',
+          departmentCode: deptMap.get(v.departmentId)?.code ?? '',
+          subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : 'EVENT',
+          subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : e.notes || 'Fixed Event',
+          facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+          classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+          laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+        };
+      }),
+    });
+  } catch (err) {
+    console.error('Grid view query failed:', err);
+    res.status(500).json({ error: 'Unable to load timetable grid view.' });
+  }
+});
+
+// Real-Time Institutional Conflict Matrix (Faculty Double-Booking & Room/Lab Overlaps)
+apiRouter.get(
+  '/conflicts/matrix',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const scope = String(req.query.scope || 'LATEST_ACTIVE'); // LATEST_ACTIVE | PUBLISHED_ONLY
+      const departmentFilterId = req.query.departmentId ? Number(req.query.departmentId) : 0;
+
+      const [
+        [inst],
+        allDepts,
+        allSecs,
+        allSubj,
+        allFac,
+        allRooms,
+        allLabs,
+        allSlots,
+        allVersions,
+      ] = await Promise.all([
+        db.select().from(institutions).limit(1),
+        db.select().from(departments),
+        db.select().from(sections),
+        db.select().from(subjects),
+        db.select().from(faculty),
+        db.select().from(classrooms),
+        db.select().from(laboratories),
+        db.select().from(timeSlots),
+        db.select().from(timetableVersions),
+      ]);
+
+      const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+      const secMap = new Map(allSecs.map((s) => [s.id, s]));
+      const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+      const facMap = new Map(allFac.map((f) => [f.id, f]));
+      const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+      const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+      const latestPerSection = new Map<number, (typeof allVersions)[number]>();
+      for (const v of [...allVersions].sort((a, b) => b.versionNumber - a.versionNumber)) {
+        if (scope === 'PUBLISHED_ONLY') {
+          if (v.status !== 'PUBLISHED') continue;
+        } else {
+          if (v.status === 'SUPERSEDED' || v.status === 'REJECTED') continue;
+        }
+        if (!latestPerSection.has(v.sectionId)) {
+          latestPerSection.set(v.sectionId, v);
+        }
+      }
+
+      const scannedVersions = Array.from(latestPerSection.values());
+      const verIds = scannedVersions.map((v) => v.id);
+      const verMap = new Map(scannedVersions.map((v) => [v.id, v]));
+
+      const rawEntries =
+        verIds.length > 0
+          ? await db
+              .select()
+              .from(timetableEntries)
+              .where(inArray(timetableEntries.timetableVersionId, verIds))
+          : [];
+
+      const matrixEntries = rawEntries.map((e) => {
+        const v = verMap.get(e.timetableVersionId)!;
+        const dept = deptMap.get(v.departmentId);
+        const sec = secMap.get(v.sectionId);
+        const subj = e.subjectId ? subjMap.get(e.subjectId) : undefined;
+        const fac = e.facultyId ? facMap.get(e.facultyId) : undefined;
+        const room = e.classroomId ? roomMap.get(e.classroomId) : undefined;
+        const lab = e.laboratoryId ? labMap.get(e.laboratoryId) : undefined;
+
+        return {
+          id: e.id,
+          versionId: v.id,
+          versionTitle: v.title,
+          versionNumber: v.versionNumber,
+          versionStatus: v.status as TimetableStatus,
+          departmentId: v.departmentId,
+          departmentCode: dept?.code ?? '',
+          departmentName: dept?.name ?? '',
+          sectionId: v.sectionId,
+          sectionName: sec?.name ?? '',
+          dayOfWeek: e.dayOfWeek as DayOfWeek,
+          slotNumber: e.slotNumber,
+          durationSlots: e.durationSlots || 1,
+          entryType: e.entryType,
+          subjectCode: subj?.code ?? 'EVENT',
+          subjectName: subj?.name ?? (e.notes || 'Fixed Event'),
+          facultyId: e.facultyId ?? null,
+          facultyName: fac?.fullName ?? '',
+          classroomId: e.classroomId ?? null,
+          classroomCode: room?.roomNumber ?? '',
+          laboratoryId: e.laboratoryId ?? null,
+          laboratoryCode: lab?.labCode ?? '',
+        };
+      });
+
+      const workingDays = ((inst?.workingDays as DayOfWeek[]) ?? ['MON', 'TUE', 'WED', 'THU', 'FRI']).filter(
+        (d) => d !== 'SAT',
+      );
+
+      const matrix = computeConflictMatrix({
+        workingDays: workingDays.length > 0 ? workingDays : ['MON', 'TUE', 'WED', 'THU', 'FRI'],
+        timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+        entries: matrixEntries,
+        facultyList: allFac.map((f) => ({
+          id: f.id,
+          employeeCode: f.employeeCode,
+          fullName: f.fullName,
+          departmentCode: deptMap.get(f.departmentId)?.code ?? '',
+        })),
+        classroomsList: allRooms.map((r) => ({
+          id: r.id,
+          roomNumber: r.roomNumber,
+          building: r.building,
+          departmentCode: r.departmentId ? deptMap.get(r.departmentId)?.code ?? '' : 'Shared',
+          isShared: r.isShared,
+        })),
+        laboratoriesList: allLabs.map((l) => ({
+          id: l.id,
+          labCode: l.labCode,
+          name: l.name,
+          departmentCode: l.departmentId ? deptMap.get(l.departmentId)?.code ?? '' : 'Shared',
+          isShared: l.isShared,
+        })),
+        sectionsScanned: new Set(scannedVersions.map((v) => v.sectionId)).size,
+        versionsScanned: scannedVersions.length,
+      });
+
+      // Optional department filter applied cleanly on returned violations while keeping global occupancy truth
+      const filteredViolations = departmentFilterId
+        ? matrix.violations.filter((v) =>
+            v.allocations.some((a) => a.departmentId === departmentFilterId),
+          )
+        : matrix.violations;
+
+      res.json({
+        scannedAt: new Date().toISOString(),
+        scope,
+        departments: allDepts.map((d) => ({ id: d.id, code: d.code, name: d.name })),
+        ...matrix,
+        violations: filteredViolations,
+      });
+    } catch (err) {
+      console.error('Conflict matrix scan failed:', err);
+      res.status(500).json({ error: 'Unable to compute institutional conflict matrix.' });
+    }
+  },
+);
+
+// Dedicated Student & Faculty Published-Only Portals
+apiRouter.get('/portal/student', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const allSecs = await db.select().from(sections);
+    const requestedSectionId = Number(req.query.sectionId || u.studentSectionId || allSecs[0]?.id || 0);
+
+    const [published] = await db
+      .select()
+      .from(timetableVersions)
+      .where(
+        and(
+          eq(timetableVersions.sectionId, requestedSectionId),
+          eq(timetableVersions.status, 'PUBLISHED'),
+        ),
+      )
+      .orderBy(desc(timetableVersions.versionNumber))
+      .limit(1);
+
+    const allSlots = await db.select().from(timeSlots);
+    const [sec] = await db.select().from(sections).where(eq(sections.id, requestedSectionId)).limit(1);
+    const [dept] = sec
+      ? await db.select().from(departments).where(eq(departments.id, sec.departmentId)).limit(1)
+      : [];
+
+    if (!published) {
+      res.json({
+        published: null,
+        section: sec ?? null,
+        department: dept ?? null,
+        timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+        entries: [],
+        availableSections: allSecs,
+      });
+      return;
+    }
+
+    const [entries, allSubj, allFac, allRooms, allLabs] = await Promise.all([
+      db.select().from(timetableEntries).where(eq(timetableEntries.timetableVersionId, published.id)),
+      db.select().from(subjects),
+      db.select().from(faculty),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+    ]);
+
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+    res.json({
+      published,
+      section: sec ?? null,
+      department: dept ?? null,
+      timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+      availableSections: allSecs,
+      entries: entries.map((e) => ({
+        ...e,
+        subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : 'EVENT',
+        subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : e.notes || 'Fixed Event',
+        facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+        classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+        laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+      })),
+    });
+  } catch (err) {
+    console.error('Student portal load failed:', err);
+    res.status(500).json({ error: 'Unable to load published student timetable.' });
+  }
+});
+
+apiRouter.get('/portal/faculty', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const allFac = await db.select().from(faculty);
+    const requestedFacultyId = Number(req.query.facultyId || u.facultyId || allFac[0]?.id || 0);
+    const [facRecord] = allFac.filter((f) => f.id === requestedFacultyId);
+
+    const publishedVersions = await db
+      .select()
+      .from(timetableVersions)
+      .where(eq(timetableVersions.status, 'PUBLISHED'));
+    const pubIds = publishedVersions.map((v) => v.id);
+    const verMap = new Map(publishedVersions.map((v) => [v.id, v]));
+
+    const entries =
+      pubIds.length > 0 && requestedFacultyId
+        ? await db
+            .select()
+            .from(timetableEntries)
+            .where(
+              and(
+                inArray(timetableEntries.timetableVersionId, pubIds),
+                eq(timetableEntries.facultyId, requestedFacultyId),
+              ),
+            )
+        : [];
+
+    const allSecs = await db.select().from(sections);
+    const allSubj = await db.select().from(subjects);
+    const allRooms = await db.select().from(classrooms);
+    const allLabs = await db.select().from(laboratories);
+    const allSlots = await db.select().from(timeSlots);
+
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+    res.json({
+      facultyMember: facRecord ?? null,
+      allFaculty: allFac,
+      timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+      entries: entries.map((e) => {
+        const ver = verMap.get(e.timetableVersionId);
+        return {
+          ...e,
+          sectionName: ver ? secMap.get(ver.sectionId)?.name ?? '' : '',
+          subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : '',
+          subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : '',
+          classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+          laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+        };
+      }),
+    });
+  } catch (err) {
+    console.error('Faculty portal load failed:', err);
+    res.status(500).json({ error: 'Unable to load faculty schedule.' });
+  }
+});
+
+// Reports & Analytics Endpoint (Real PostgreSQL Aggregations)
+apiRouter.get('/reports/analytics', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const [allDepts, allFac, allRooms, allLabs, allSubj, allVersions, allEntries, allSlots] =
+      await Promise.all([
+        db.select().from(departments),
+        db.select().from(faculty),
+        db.select().from(classrooms),
+        db.select().from(laboratories),
+        db.select().from(subjects),
+        db.select().from(timetableVersions),
+        db.select().from(timetableEntries),
+        db.select().from(timeSlots),
+      ]);
+
+    const teachingSlotCount = allSlots.filter((s) => !s.isBreak).length * 5; // 5 core working days
+    const activeVersions = allVersions.filter(
+      (v) => v.status !== 'REJECTED' && v.status !== 'SUPERSEDED',
+    );
+    const activeIds = new Set(activeVersions.map((v) => v.id));
+
+    const deptScoped = u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD';
+
+    const facultyWorkload = allFac
+      .filter((f) => (!deptScoped || !u.departmentId ? true : f.departmentId === u.departmentId))
+      .map((f) => {
+        const assignedHours = allEntries
+          .filter((e) => e.facultyId === f.id && activeIds.has(e.timetableVersionId))
+          .reduce((acc, e) => acc + (e.durationSlots || 1), 0);
+        return {
+          name: f.fullName,
+          employeeCode: f.employeeCode,
+          assignedHours,
+          maxWeeklyHours: f.maxWeeklyHours,
+          utilizationPct: Math.round((assignedHours / Math.max(1, f.maxWeeklyHours)) * 100),
+        };
+      });
+
+    const classroomUtilization = allRooms.map((r) => {
+      const usedHours = allEntries
+        .filter((e) => e.classroomId === r.id && activeIds.has(e.timetableVersionId))
+        .reduce((acc, e) => acc + (e.durationSlots || 1), 0);
+      return {
+        roomNumber: r.roomNumber,
+        building: r.building,
+        capacity: r.capacity,
+        usedHours,
+        availableHours: teachingSlotCount,
+        utilizationPct: Math.round((usedHours / Math.max(1, teachingSlotCount)) * 100),
+      };
+    });
+
+    const labUtilization = allLabs.map((l) => {
+      const usedHours = allEntries
+        .filter((e) => e.laboratoryId === l.id && activeIds.has(e.timetableVersionId))
+        .reduce((acc, e) => acc + (e.durationSlots || 1), 0);
+      return {
+        labCode: l.labCode,
+        name: l.name,
+        capacity: l.capacity,
+        usedHours,
+        availableHours: teachingSlotCount,
+        utilizationPct: Math.round((usedHours / Math.max(1, teachingSlotCount)) * 100),
+      };
+    });
+
+    const approvalFunnel = [
+      { stage: 'Draft / Correction', count: activeVersions.filter((v) => ['DRAFT', 'RETURNED_FOR_CORRECTION'].includes(v.status)).length },
+      { stage: 'Institute Coord', count: activeVersions.filter((v) => ['SUBMITTED_TO_INSTITUTE', 'INSTITUTE_REVIEW'].includes(v.status)).length },
+      { stage: 'HOD Review', count: activeVersions.filter((v) => ['FORWARDED_TO_HOD', 'HOD_REVIEW'].includes(v.status)).length },
+      { stage: 'Academic Dean', count: activeVersions.filter((v) => ['FORWARDED_TO_DEAN', 'DEAN_REVIEW'].includes(v.status)).length },
+      { stage: 'Principal', count: activeVersions.filter((v) => ['FORWARDED_TO_PRINCIPAL', 'PRINCIPAL_REVIEW', 'APPROVED'].includes(v.status)).length },
+      { stage: 'Published', count: activeVersions.filter((v) => v.status === 'PUBLISHED').length },
+    ];
+
+    const subjectDistribution = ['CORE', 'ELECTIVE', 'COMMON'].map((cat) => ({
+      category: cat,
+      subjectsCount: allSubj.filter((s) => s.category === cat).length,
+      weeklyHours: allSubj
+        .filter((s) => s.category === cat)
+        .reduce((acc, s) => acc + s.lectureHoursPerWeek + s.practicalHoursPerWeek, 0),
+    }));
+
+    const deptComparison = allDepts.map((d) => {
+      const vers = activeVersions.filter((v) => v.departmentId === d.id);
+      return {
+        department: d.code,
+        versions: vers.length,
+        avgQuality:
+          vers.length > 0
+            ? Math.round(vers.reduce((acc, v) => acc + v.qualityScore, 0) / vers.length)
+            : 0,
+        published: vers.filter((v) => v.status === 'PUBLISHED').length,
+      };
+    });
+
+    res.json({
+      facultyWorkload,
+      classroomUtilization,
+      labUtilization,
+      approvalFunnel,
+      subjectDistribution,
+      deptComparison,
+    });
+  } catch (err) {
+    console.error('Analytics query failed:', err);
+    res.status(500).json({ error: 'Unable to load institutional reports.' });
+  }
+});
+
+// Notifications
+apiRouter.get('/notifications', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const rows = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.recipientUserId, req.authUser!.id))
+      .orderBy(desc(notifications.createdAt))
+      .limit(50);
+    res.json({ notifications: rows });
+  } catch (err) {
+    console.error('Notifications load failed:', err);
+    res.status(500).json({ error: 'Unable to fetch notifications.' });
+  }
+});
+
+apiRouter.post('/notifications/:id/read', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    await db
+      .update(notifications)
+      .set({ isRead: true })
+      .where(
+        and(
+          eq(notifications.id, Number(req.params.id)),
+          eq(notifications.recipientUserId, req.authUser!.id),
+        ),
+      );
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Mark notification read failed:', err);
+    res.status(500).json({ error: 'Unable to update notification.' });
+  }
+});
+
+apiRouter.post('/notifications/read-all', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    await db
+      .update(notifications)
+      .set({ isRead: true })
+      .where(eq(notifications.recipientUserId, req.authUser!.id));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Mark all notifications read failed:', err);
+    res.status(500).json({ error: 'Unable to update notifications.' });
+  }
+});
+
+// Audit Logs (Admin/Leadership)
+apiRouter.get(
+  '/audit-logs',
+  requireAuth,
+  requireRoles('INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const logs = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(100);
+      res.json({ logs });
+    } catch (err) {
+      console.error('Audit logs query failed:', err);
+      res.status(500).json({ error: 'Unable to fetch audit logs.' });
+    }
+  },
+);
+
+// User & Role Management (Principal only)
+apiRouter.get(
+  '/users',
+  requireAuth,
+  requireRoles('PRINCIPAL', 'ACADEMIC_DEAN'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const rows = await db
+        .select({
+          id: users.id,
+          email: users.email,
+          fullName: users.fullName,
+          designation: users.designation,
+          isActive: users.isActive,
+          roleCode: roles.code,
+          roleName: roles.name,
+          departmentId: userRoleAssignments.departmentId,
+          departmentCode: departments.code,
+        })
+        .from(users)
+        .leftJoin(userRoleAssignments, eq(users.id, userRoleAssignments.userId))
+        .leftJoin(roles, eq(userRoleAssignments.roleId, roles.id))
+        .leftJoin(departments, eq(userRoleAssignments.departmentId, departments.id));
+
+      const allRoles = await db.select().from(roles).orderBy(roles.hierarchyLevel);
+      res.json({ users: rows, roles: allRoles });
+    } catch (err) {
+      console.error('Users fetch failed:', err);
+      res.status(500).json({ error: 'Unable to fetch user directory.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/users/:id/role',
+  requireAuth,
+  requireRoles('PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const targetUserId = Number(req.params.id);
+      const { roleCode, departmentId } = req.body ?? {};
+      const [role] = await db.select().from(roles).where(eq(roles.code, String(roleCode))).limit(1);
+      if (!role) {
+        res.status(400).json({ error: 'Invalid role code.' });
+        return;
+      }
+
+      await db.transaction(async (tx) => {
+        await tx.delete(userRoleAssignments).where(eq(userRoleAssignments.userId, targetUserId));
+        await tx.insert(userRoleAssignments).values({
+          userId: targetUserId,
+          roleId: role.id,
+          departmentId: departmentId ? Number(departmentId) : null,
+          isPrimary: true,
+        });
+      });
+
+      await recordAudit(req, 'USER_ROLE_UPDATED', 'user', targetUserId, {
+        roleCode: role.code,
+        departmentId: departmentId || null,
+      });
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('User role update failed:', err);
+      res.status(500).json({ error: 'Unable to update user role.' });
+    }
+  },
+);
+
+// Institution Settings Update (Principal only)
+apiRouter.put(
+  '/institution',
+  requireAuth,
+  requireRoles('PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { name, address, academicPolicyNotes, workingDays } = req.body ?? {};
+      const [inst] = await db.select().from(institutions).limit(1);
+      if (!inst) {
+        res.status(404).json({ error: 'Institution not found.' });
+        return;
+      }
+      const [updated] = await db
+        .update(institutions)
+        .set({
+          name: name ? String(name).trim() : inst.name,
+          address: address ? String(address).trim() : inst.address,
+          academicPolicyNotes:
+            typeof academicPolicyNotes === 'string' ? academicPolicyNotes : inst.academicPolicyNotes,
+          workingDays: Array.isArray(workingDays) ? workingDays : inst.workingDays,
+        })
+        .where(eq(institutions.id, inst.id))
+        .returning();
+
+      await recordAudit(req, 'INSTITUTION_SETTINGS_UPDATED', 'institution', inst.id, {
+        name: updated.name,
+      });
+      res.json({ institution: updated });
+    } catch (err) {
+      console.error('Institution settings update failed:', err);
+      res.status(500).json({ error: 'Unable to update institution settings.' });
+    }
+  },
+);

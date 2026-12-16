@@ -1,0 +1,6 @@
+{
+  "name": "SmartTime AI",
+  "description": "Enterprise institutional college timetable generation, conflict validation, and five-level academic approval management system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
