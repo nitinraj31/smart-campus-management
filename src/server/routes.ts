@@ -29,6 +29,10 @@ import {
 } from '../db/schema.ts';
 import { evaluateApprovalTransition, STAGE_LABELS } from '../domain/approvalStateMachine.ts';
 import { computeConflictMatrix } from '../domain/conflictMatrix.ts';
+import {
+  buildRoomUtilizationHeatmap,
+  selectLatestActiveVersionIds,
+} from '../domain/roomUtilizationHeatmap.ts';
 import type {
   ApprovalAction,
   DayOfWeek,
@@ -1975,7 +1979,7 @@ apiRouter.get('/portal/faculty', requireAuth, async (req: AuthRequest, res: Resp
 apiRouter.get('/reports/analytics', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const u = req.authUser!;
-    const [allDepts, allFac, allRooms, allLabs, allSubj, allVersions, allEntries, allSlots] =
+    const [allDepts, allFac, allRooms, allLabs, allSubj, allVersions, allEntries, allSlots, allSecs] =
       await Promise.all([
         db.select().from(departments),
         db.select().from(faculty),
@@ -1985,13 +1989,21 @@ apiRouter.get('/reports/analytics', requireAuth, async (req: AuthRequest, res: R
         db.select().from(timetableVersions),
         db.select().from(timetableEntries),
         db.select().from(timeSlots),
+        db.select().from(sections),
       ]);
 
     const teachingSlotCount = allSlots.filter((s) => !s.isBreak).length * 5; // 5 core working days
     const activeVersions = allVersions.filter(
       (v) => v.status !== 'REJECTED' && v.status !== 'SUPERSEDED',
     );
-    const activeIds = new Set(activeVersions.map((v) => v.id));
+    const activeIds = selectLatestActiveVersionIds(
+      allVersions.map((v) => ({
+        id: v.id,
+        sectionId: v.sectionId,
+        versionNumber: v.versionNumber,
+        status: v.status as TimetableStatus,
+      })),
+    );
 
     const deptScoped = u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD';
 
@@ -2038,6 +2050,43 @@ apiRouter.get('/reports/analytics', requireAuth, async (req: AuthRequest, res: R
       };
     });
 
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const versionMap = new Map(allVersions.map((v) => [v.id, v]));
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+
+    const heatmapEntries = allEntries
+      .filter((e) => activeIds.has(e.timetableVersionId))
+      .map((e) => {
+        const ver = versionMap.get(e.timetableVersionId);
+        const sec = ver ? secMap.get(ver.sectionId) : undefined;
+        const dept = ver ? deptMap.get(ver.departmentId) : undefined;
+        const subj = e.subjectId ? subjMap.get(e.subjectId) : undefined;
+        const fac = e.facultyId ? facMap.get(e.facultyId) : undefined;
+        return {
+          timetableVersionId: e.timetableVersionId,
+          sectionName: sec?.name ?? ver?.title ?? 'Section',
+          departmentCode: dept?.code ?? '',
+          dayOfWeek: e.dayOfWeek as DayOfWeek,
+          slotNumber: e.slotNumber,
+          durationSlots: e.durationSlots || 1,
+          classroomId: e.classroomId,
+          laboratoryId: e.laboratoryId,
+          subjectCode: subj?.code ?? 'EVENT',
+          subjectName: subj?.name ?? e.notes ?? 'Event',
+          facultyName: fac?.fullName ?? '',
+          entryType: e.entryType,
+        };
+      });
+
+    const roomHeatmap = buildRoomUtilizationHeatmap({
+      classrooms: allRooms,
+      laboratories: allLabs,
+      timeSlots: allSlots,
+      entries: heatmapEntries,
+    });
+
     const approvalFunnel = [
       { stage: 'Draft / Correction', count: activeVersions.filter((v) => ['DRAFT', 'RETURNED_FOR_CORRECTION'].includes(v.status)).length },
       { stage: 'Institute Coord', count: activeVersions.filter((v) => ['SUBMITTED_TO_INSTITUTE', 'INSTITUTE_REVIEW'].includes(v.status)).length },
@@ -2072,6 +2121,7 @@ apiRouter.get('/reports/analytics', requireAuth, async (req: AuthRequest, res: R
       facultyWorkload,
       classroomUtilization,
       labUtilization,
+      roomHeatmap,
       approvalFunnel,
       subjectDistribution,
       deptComparison,

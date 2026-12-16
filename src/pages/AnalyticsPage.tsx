@@ -15,6 +15,8 @@ import {
   exportAnalyticsPdf,
 } from '../services/exportService.ts';
 import { ExportToolbar } from '../components/ExportToolbar.tsx';
+import { RoomUtilizationHeatmap } from '../components/RoomUtilizationHeatmap.tsx';
+import type { RoomUtilizationHeatmapResult } from '../domain/roomUtilizationHeatmap.ts';
 
 interface AnalyticsData {
   facultyWorkload: Array<{
@@ -40,6 +42,7 @@ interface AnalyticsData {
     availableHours: number;
     utilizationPct: number;
   }>;
+  roomHeatmap?: RoomUtilizationHeatmapResult;
   approvalFunnel: Array<{ stage: string; count: number }>;
   subjectDistribution: Array<{ category: string; subjectsCount: number; weeklyHours: number }>;
   deptComparison: Array<{ department: string; versions: number; avgQuality: number; published: number }>;
@@ -90,6 +93,8 @@ export function AnalyticsPage() {
         onExportCsv={() => exportAnalyticsCsv('smarttime_institutional_analytics', data)}
         onPrint={() => window.print()}
       />
+
+      {data.roomHeatmap && <RoomUtilizationHeatmap heatmap={data.roomHeatmap} />}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white border border-[#E4E7EC] rounded-lg p-5 space-y-3">

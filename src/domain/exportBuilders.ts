@@ -3,6 +3,7 @@ import type {
   MatrixViolation,
   ResourceMatrixRow,
 } from './conflictMatrix.ts';
+import type { RoomUtilizationHeatmapResult } from './roomUtilizationHeatmap.ts';
 import type { ConflictItem, DayOfWeek } from './types.ts';
 
 export interface ExportTableDataset {
@@ -317,10 +318,11 @@ export interface AnalyticsExportInput {
     avgQuality: number;
     published: number;
   }>;
+  roomHeatmap?: RoomUtilizationHeatmapResult;
 }
 
 export function buildAnalyticsReportDatasets(data: AnalyticsExportInput): ExportTableDataset[] {
-  return [
+  const sheets: ExportTableDataset[] = [
     {
       sheetName: 'Faculty Workload',
       headers: ['Faculty Name', 'Employee Code', 'Assigned Hours', 'Max Weekly Hours', 'Utilization %'],
@@ -367,4 +369,26 @@ export function buildAnalyticsReportDatasets(data: AnalyticsExportInput): Export
       ]),
     },
   ];
+
+  if (data.roomHeatmap) {
+    sheets.push({
+      sheetName: 'Hourly Room Occupancy',
+      headers: [
+        'Building / Laboratory',
+        'Category',
+        'Avg Occupancy %',
+        ...data.roomHeatmap.teachingSlots.map((s) => `Slot ${s.slotNumber} (${s.startTime}-${s.endTime})`),
+      ],
+      rows: data.roomHeatmap.overviewRows.map((row) => [
+        row.label,
+        row.category,
+        `${row.overallPct}%`,
+        ...data.roomHeatmap!.teachingSlots.map(
+          (s) => `${row.cells[s.slotNumber]?.weeklyAvgPct ?? 0}%`,
+        ),
+      ]),
+    });
+  }
+
+  return sheets;
 }
