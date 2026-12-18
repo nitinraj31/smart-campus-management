@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BarChart3,
   Bell,
   Building2,
@@ -66,6 +67,12 @@ const NAV_ITEMS: NavItem[] = [
     roles: ['DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'],
   },
   {
+    to: '/substitutions',
+    label: 'Substitutions',
+    icon: ArrowLeftRight,
+    roles: ['DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL', 'FACULTY'],
+  },
+  {
     to: '/resources',
     label: 'Academic Resources',
     icon: Building2,
@@ -112,6 +119,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/approvals': 'Institutional Approval Queue',
   '/explorer': 'Multi-View Schedule Explorer',
   '/conflicts': 'Institutional Conflict Matrix',
+  '/substitutions': 'Live Substitutions & Reschedules',
   '/resources': 'Academic & Infrastructure Resources',
   '/portal/faculty': 'Faculty Teaching Portal',
   '/portal/student': 'Student Timetable Portal',

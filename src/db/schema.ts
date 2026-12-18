@@ -387,6 +387,55 @@ export const auditLogs = pgTable('audit_logs', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const scheduleAdjustments = pgTable('schedule_adjustments', {
+  id: serial('id').primaryKey(),
+  timetableVersionId: integer('timetable_version_id')
+    .references(() => timetableVersions.id, { onDelete: 'cascade' })
+    .notNull(),
+  timetableEntryId: integer('timetable_entry_id').references(() => timetableEntries.id, {
+    onDelete: 'set null',
+  }),
+  departmentId: integer('department_id')
+    .references(() => departments.id, { onDelete: 'cascade' })
+    .notNull(),
+  sectionId: integer('section_id')
+    .references(() => sections.id, { onDelete: 'cascade' })
+    .notNull(),
+  adjustmentType: text('adjustment_type').notNull(), // SUBSTITUTION | RESCHEDULE | ROOM_SWAP | CANCELLATION
+  effectiveDate: text('effective_date').notNull(),
+  originalDay: text('original_day').notNull(),
+  originalSlot: integer('original_slot').notNull(),
+  durationSlots: integer('duration_slots').default(1).notNull(),
+  subjectId: integer('subject_id').references(() => subjects.id, {
+    onDelete: 'set null',
+  }),
+  originalFacultyId: integer('original_faculty_id').references(() => faculty.id, {
+    onDelete: 'set null',
+  }),
+  replacementFacultyId: integer('replacement_faculty_id').references(() => faculty.id, {
+    onDelete: 'set null',
+  }),
+  targetDay: text('target_day'),
+  targetSlot: integer('target_slot'),
+  targetClassroomId: integer('target_classroom_id').references(() => classrooms.id, {
+    onDelete: 'set null',
+  }),
+  targetLaboratoryId: integer('target_laboratory_id').references(() => laboratories.id, {
+    onDelete: 'set null',
+  }),
+  reason: text('reason').notNull(),
+  status: text('status').default('PENDING_APPROVAL').notNull(), // PENDING_APPROVAL | APPROVED | REJECTED | CANCELLED
+  requestedById: integer('requested_by_id')
+    .references(() => users.id)
+    .notNull(),
+  reviewedById: integer('reviewed_by_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  reviewRemarks: text('review_remarks').default('').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  reviewedAt: timestamp('reviewed_at'),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   roleAssignments: many(userRoleAssignments),
 }));

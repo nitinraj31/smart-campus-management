@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
-import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, or } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   academicCalendar,
@@ -16,6 +16,7 @@ import {
   laboratories,
   notifications,
   roles,
+  scheduleAdjustments,
   sections,
   semesters,
   students,
@@ -29,11 +30,17 @@ import {
 } from '../db/schema.ts';
 import { evaluateApprovalTransition, STAGE_LABELS } from '../domain/approvalStateMachine.ts';
 import { computeConflictMatrix } from '../domain/conflictMatrix.ts';
+import { buildIcsCalendar } from '../domain/icsCalendar.ts';
 import {
   buildRoomUtilizationHeatmap,
   selectLatestActiveVersionIds,
 } from '../domain/roomUtilizationHeatmap.ts';
 import { solveAndRepairTimetable } from '../domain/solverAssistant.ts';
+import {
+  findRescheduleSlots,
+  rankSubstituteCandidates,
+  type AdjustmentType,
+} from '../domain/substitutionEngine.ts';
 import type {
   ApprovalAction,
   DayOfWeek,
@@ -2027,17 +2034,28 @@ apiRouter.get('/portal/student', requireAuth, async (req: AuthRequest, res: Resp
         department: dept ?? null,
         timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
         entries: [],
+        activeAdjustments: [],
         availableSections: allSecs,
       });
       return;
     }
 
-    const [entries, allSubj, allFac, allRooms, allLabs] = await Promise.all([
+    const [entries, allSubj, allFac, allRooms, allLabs, approvedAdjs] = await Promise.all([
       db.select().from(timetableEntries).where(eq(timetableEntries.timetableVersionId, published.id)),
       db.select().from(subjects),
       db.select().from(faculty),
       db.select().from(classrooms),
       db.select().from(laboratories),
+      db
+        .select()
+        .from(scheduleAdjustments)
+        .where(
+          and(
+            eq(scheduleAdjustments.sectionId, requestedSectionId),
+            eq(scheduleAdjustments.status, 'APPROVED'),
+          ),
+        )
+        .orderBy(desc(scheduleAdjustments.effectiveDate)),
     ]);
 
     const subjMap = new Map(allSubj.map((s) => [s.id, s]));
@@ -2059,10 +2077,107 @@ apiRouter.get('/portal/student', requireAuth, async (req: AuthRequest, res: Resp
         classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
         laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
       })),
+      activeAdjustments: approvedAdjs.map((a) => ({
+        ...a,
+        subjectCode: a.subjectId ? subjMap.get(a.subjectId)?.code ?? '' : '',
+        subjectName: a.subjectId ? subjMap.get(a.subjectId)?.name ?? '' : '',
+        originalFacultyName: a.originalFacultyId ? facMap.get(a.originalFacultyId)?.fullName ?? '' : '',
+        replacementFacultyName: a.replacementFacultyId ? facMap.get(a.replacementFacultyId)?.fullName ?? null : null,
+        targetRoomLabel: a.targetLaboratoryId
+          ? labMap.get(a.targetLaboratoryId)?.labCode ?? ''
+          : a.targetClassroomId
+            ? roomMap.get(a.targetClassroomId)?.roomNumber ?? ''
+            : '',
+      })),
     });
   } catch (err) {
     console.error('Student portal load failed:', err);
     res.status(500).json({ error: 'Unable to load published student timetable.' });
+  }
+});
+
+apiRouter.get('/portal/student/ics', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const allSecs = await db.select().from(sections);
+    const requestedSectionId = Number(req.query.sectionId || u.studentSectionId || allSecs[0]?.id || 0);
+    const [published] = await db
+      .select()
+      .from(timetableVersions)
+      .where(and(eq(timetableVersions.sectionId, requestedSectionId), eq(timetableVersions.status, 'PUBLISHED')))
+      .orderBy(desc(timetableVersions.versionNumber))
+      .limit(1);
+
+    if (!published) {
+      res.status(404).json({ error: 'No published timetable found for this section.' });
+      return;
+    }
+
+    const [sec, entries, allSlots, allSubj, allFac, allRooms, allLabs, approvedAdjs] = await Promise.all([
+      db.select().from(sections).where(eq(sections.id, requestedSectionId)).limit(1),
+      db.select().from(timetableEntries).where(eq(timetableEntries.timetableVersionId, published.id)),
+      db.select().from(timeSlots),
+      db.select().from(subjects),
+      db.select().from(faculty),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db
+        .select()
+        .from(scheduleAdjustments)
+        .where(and(eq(scheduleAdjustments.sectionId, requestedSectionId), eq(scheduleAdjustments.status, 'APPROVED'))),
+    ]);
+
+    const secName = sec[0]?.name ?? 'Section';
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+    const content = buildIcsCalendar({
+      calendarTitle: `${secName} · SmartTime AI Schedule`,
+      timeSlots: allSlots,
+      entries: entries.map((e) => ({
+        dayOfWeek: e.dayOfWeek as DayOfWeek,
+        slotNumber: e.slotNumber,
+        durationSlots: e.durationSlots,
+        subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : 'EVENT',
+        subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : e.notes || 'Fixed Event',
+        facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+        sectionName: secName,
+        classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+        laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+        entryType: e.entryType,
+      })),
+      adjustments: approvedAdjs.map((a) => ({
+        id: a.id,
+        adjustmentType: a.adjustmentType,
+        effectiveDate: a.effectiveDate,
+        originalDay: a.originalDay,
+        originalSlot: a.originalSlot,
+        targetDay: a.targetDay,
+        targetSlot: a.targetSlot,
+        durationSlots: a.durationSlots,
+        subjectCode: a.subjectId ? subjMap.get(a.subjectId)?.code ?? '' : 'SESSION',
+        subjectName: a.subjectId ? subjMap.get(a.subjectId)?.name ?? '' : 'Academic Session',
+        sectionName: secName,
+        originalFacultyName: a.originalFacultyId ? facMap.get(a.originalFacultyId)?.fullName ?? '' : '',
+        replacementFacultyName: a.replacementFacultyId ? facMap.get(a.replacementFacultyId)?.fullName ?? null : null,
+        roomLabel: a.targetLaboratoryId
+          ? labMap.get(a.targetLaboratoryId)?.labCode ?? ''
+          : a.targetClassroomId
+            ? roomMap.get(a.targetClassroomId)?.roomNumber ?? ''
+            : 'Campus',
+        reason: a.reason,
+      })),
+    });
+
+    res.json({
+      filename: `${secName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_timetable.ics`,
+      content,
+    });
+  } catch (err) {
+    console.error('Student ICS generation failed:', err);
+    res.status(500).json({ error: 'Unable to generate ICS calendar feed.' });
   }
 });
 
@@ -2093,14 +2208,32 @@ apiRouter.get('/portal/faculty', requireAuth, async (req: AuthRequest, res: Resp
             )
         : [];
 
-    const allSecs = await db.select().from(sections);
-    const allSubj = await db.select().from(subjects);
-    const allRooms = await db.select().from(classrooms);
-    const allLabs = await db.select().from(laboratories);
-    const allSlots = await db.select().from(timeSlots);
+    const [allSecs, allSubj, allRooms, allLabs, allSlots, approvedAdjs] = await Promise.all([
+      db.select().from(sections),
+      db.select().from(subjects),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(timeSlots),
+      requestedFacultyId
+        ? db
+            .select()
+            .from(scheduleAdjustments)
+            .where(
+              and(
+                eq(scheduleAdjustments.status, 'APPROVED'),
+                or(
+                  eq(scheduleAdjustments.originalFacultyId, requestedFacultyId),
+                  eq(scheduleAdjustments.replacementFacultyId, requestedFacultyId),
+                ),
+              ),
+            )
+            .orderBy(desc(scheduleAdjustments.effectiveDate))
+        : Promise.resolve([]),
+    ]);
 
     const secMap = new Map(allSecs.map((s) => [s.id, s]));
     const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
     const roomMap = new Map(allRooms.map((r) => [r.id, r]));
     const labMap = new Map(allLabs.map((l) => [l.id, l]));
 
@@ -2119,10 +2252,131 @@ apiRouter.get('/portal/faculty', requireAuth, async (req: AuthRequest, res: Resp
           laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
         };
       }),
+      activeAdjustments: approvedAdjs.map((a) => ({
+        ...a,
+        sectionName: secMap.get(a.sectionId)?.name ?? '',
+        subjectCode: a.subjectId ? subjMap.get(a.subjectId)?.code ?? '' : '',
+        subjectName: a.subjectId ? subjMap.get(a.subjectId)?.name ?? '' : '',
+        originalFacultyName: a.originalFacultyId ? facMap.get(a.originalFacultyId)?.fullName ?? '' : '',
+        replacementFacultyName: a.replacementFacultyId ? facMap.get(a.replacementFacultyId)?.fullName ?? null : null,
+        targetRoomLabel: a.targetLaboratoryId
+          ? labMap.get(a.targetLaboratoryId)?.labCode ?? ''
+          : a.targetClassroomId
+            ? roomMap.get(a.targetClassroomId)?.roomNumber ?? ''
+            : '',
+      })),
     });
   } catch (err) {
     console.error('Faculty portal load failed:', err);
     res.status(500).json({ error: 'Unable to load faculty schedule.' });
+  }
+});
+
+apiRouter.get('/portal/faculty/ics', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const allFac = await db.select().from(faculty);
+    const requestedFacultyId = Number(req.query.facultyId || u.facultyId || allFac[0]?.id || 0);
+    const facRecord = allFac.find((f) => f.id === requestedFacultyId);
+    if (!facRecord) {
+      res.status(404).json({ error: 'Faculty member not found.' });
+      return;
+    }
+
+    const publishedVersions = await db
+      .select()
+      .from(timetableVersions)
+      .where(eq(timetableVersions.status, 'PUBLISHED'));
+    const pubIds = publishedVersions.map((v) => v.id);
+    const verMap = new Map(publishedVersions.map((v) => [v.id, v]));
+
+    const entries =
+      pubIds.length > 0
+        ? await db
+            .select()
+            .from(timetableEntries)
+            .where(
+              and(
+                inArray(timetableEntries.timetableVersionId, pubIds),
+                eq(timetableEntries.facultyId, requestedFacultyId),
+              ),
+            )
+        : [];
+
+    const [allSecs, allSubj, allRooms, allLabs, allSlots, approvedAdjs] = await Promise.all([
+      db.select().from(sections),
+      db.select().from(subjects),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(timeSlots),
+      db
+        .select()
+        .from(scheduleAdjustments)
+        .where(
+          and(
+            eq(scheduleAdjustments.status, 'APPROVED'),
+            or(
+              eq(scheduleAdjustments.originalFacultyId, requestedFacultyId),
+              eq(scheduleAdjustments.replacementFacultyId, requestedFacultyId),
+            ),
+          ),
+        ),
+    ]);
+
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+    const content = buildIcsCalendar({
+      calendarTitle: `${facRecord.fullName} · SmartTime AI Teaching Schedule`,
+      timeSlots: allSlots,
+      entries: entries.map((e) => {
+        const ver = verMap.get(e.timetableVersionId);
+        return {
+          dayOfWeek: e.dayOfWeek as DayOfWeek,
+          slotNumber: e.slotNumber,
+          durationSlots: e.durationSlots,
+          subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : '',
+          subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : '',
+          facultyName: facRecord.fullName,
+          sectionName: ver ? secMap.get(ver.sectionId)?.name ?? '' : '',
+          classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+          laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+          entryType: e.entryType,
+        };
+      }),
+      adjustments: approvedAdjs.map((a) => ({
+        id: a.id,
+        adjustmentType: a.adjustmentType,
+        effectiveDate: a.effectiveDate,
+        originalDay: a.originalDay,
+        originalSlot: a.originalSlot,
+        targetDay: a.targetDay,
+        targetSlot: a.targetSlot,
+        durationSlots: a.durationSlots,
+        subjectCode: a.subjectId ? subjMap.get(a.subjectId)?.code ?? '' : 'SESSION',
+        subjectName: a.subjectId ? subjMap.get(a.subjectId)?.name ?? '' : 'Academic Session',
+        sectionName: secMap.get(a.sectionId)?.name ?? '',
+        originalFacultyName: a.originalFacultyId ? facMap.get(a.originalFacultyId)?.fullName ?? '' : '',
+        replacementFacultyName: a.replacementFacultyId ? facMap.get(a.replacementFacultyId)?.fullName ?? null : null,
+        roomLabel: a.targetLaboratoryId
+          ? labMap.get(a.targetLaboratoryId)?.labCode ?? ''
+          : a.targetClassroomId
+            ? roomMap.get(a.targetClassroomId)?.roomNumber ?? ''
+            : 'Campus',
+        reason: a.reason,
+      })),
+    });
+
+    res.json({
+      filename: `${facRecord.employeeCode.toLowerCase()}_teaching_schedule.ics`,
+      content,
+    });
+  } catch (err) {
+    console.error('Faculty ICS generation failed:', err);
+    res.status(500).json({ error: 'Unable to generate ICS calendar feed.' });
   }
 });
 
@@ -2451,3 +2705,582 @@ apiRouter.put(
     }
   },
 );
+
+// Live Faculty Substitution & Reschedule Manager Routes
+apiRouter.get('/substitutions', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const [
+      allAdj,
+      allVersions,
+      allEntries,
+      allDepts,
+      allSecs,
+      allSubj,
+      allFac,
+      allRooms,
+      allLabs,
+      allSlots,
+      allUsers,
+    ] = await Promise.all([
+      db.select().from(scheduleAdjustments).orderBy(desc(scheduleAdjustments.createdAt)),
+      db.select().from(timetableVersions),
+      db.select().from(timetableEntries),
+      db.select().from(departments),
+      db.select().from(sections),
+      db.select().from(subjects),
+      db.select().from(faculty),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(timeSlots),
+      db.select().from(users),
+    ]);
+
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+    const userMap = new Map(allUsers.map((usr) => [usr.id, usr]));
+    const verMap = new Map(allVersions.map((v) => [v.id, v]));
+
+    const deptScoped = (u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && u.departmentId;
+
+    const filteredAdj = allAdj.filter((a) => {
+      if (deptScoped) return a.departmentId === u.departmentId;
+      if (u.roleCode === 'FACULTY' && u.facultyId) {
+        return a.originalFacultyId === u.facultyId || a.replacementFacultyId === u.facultyId;
+      }
+      if (u.roleCode === 'STUDENT' && u.studentSectionId) {
+        return a.sectionId === u.studentSectionId && a.status === 'APPROVED';
+      }
+      return true;
+    });
+
+    // Expose active published/approved schedules for creating new substitutions or reschedules
+    const activeVersions = allVersions.filter((v) => {
+      if (!['PUBLISHED', 'APPROVED'].includes(v.status)) return false;
+      if (deptScoped) return v.departmentId === u.departmentId;
+      return true;
+    });
+
+    const activeVersionSessions = activeVersions.map((v) => {
+      const sec = secMap.get(v.sectionId);
+      const dept = deptMap.get(v.departmentId);
+      const vEntries = allEntries
+        .filter((e) => e.timetableVersionId === v.id && e.entryType !== 'FIXED_EVENT')
+        .map((e) => ({
+          id: e.id,
+          timetableVersionId: e.timetableVersionId,
+          dayOfWeek: e.dayOfWeek,
+          slotNumber: e.slotNumber,
+          durationSlots: e.durationSlots,
+          entryType: e.entryType,
+          subjectId: e.subjectId,
+          subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : '',
+          subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : '',
+          facultyId: e.facultyId,
+          facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+          classroomId: e.classroomId,
+          classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+          laboratoryId: e.laboratoryId,
+          laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+        }));
+
+      return {
+        versionId: v.id,
+        title: v.title,
+        status: v.status,
+        departmentId: v.departmentId,
+        departmentCode: dept?.code ?? '',
+        sectionId: v.sectionId,
+        sectionName: sec?.name ?? '',
+        studentCount: sec?.studentCount ?? 0,
+        entries: vEntries,
+      };
+    });
+
+    res.json({
+      adjustments: filteredAdj.map((a) => ({
+        ...a,
+        versionTitle: verMap.get(a.timetableVersionId)?.title ?? '',
+        departmentCode: deptMap.get(a.departmentId)?.code ?? '',
+        sectionName: secMap.get(a.sectionId)?.name ?? '',
+        subjectCode: a.subjectId ? subjMap.get(a.subjectId)?.code ?? '' : '',
+        subjectName: a.subjectId ? subjMap.get(a.subjectId)?.name ?? '' : '',
+        originalFacultyName: a.originalFacultyId ? facMap.get(a.originalFacultyId)?.fullName ?? '' : '',
+        replacementFacultyName: a.replacementFacultyId ? facMap.get(a.replacementFacultyId)?.fullName ?? null : null,
+        targetRoomLabel: a.targetLaboratoryId
+          ? labMap.get(a.targetLaboratoryId)?.labCode ?? ''
+          : a.targetClassroomId
+            ? roomMap.get(a.targetClassroomId)?.roomNumber ?? ''
+            : '',
+        requestedByName: userMap.get(a.requestedById)?.fullName ?? 'Staff',
+        reviewedByName: a.reviewedById ? userMap.get(a.reviewedById)?.fullName ?? null : null,
+      })),
+      schedulableVersions: activeVersionSessions,
+      timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+      classrooms: allRooms,
+      laboratories: allLabs,
+    });
+  } catch (err) {
+    console.error('Failed to load substitutions:', err);
+    res.status(500).json({ error: 'Unable to load substitution & reschedule data.' });
+  }
+});
+
+apiRouter.post(
+  '/substitutions/candidates',
+  requireAuth,
+  requireRoles('FACULTY', 'DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { versionId, entryId, effectiveDate } = req.body ?? {};
+      const verId = Number(versionId);
+      const entId = Number(entryId);
+      const dateStr = String(effectiveDate || new Date().toISOString().slice(0, 10));
+
+      const [version] = await db
+        .select()
+        .from(timetableVersions)
+        .where(eq(timetableVersions.id, verId))
+        .limit(1);
+      const [entry] = await db
+        .select()
+        .from(timetableEntries)
+        .where(eq(timetableEntries.id, entId))
+        .limit(1);
+
+      if (!version || !entry || entry.timetableVersionId !== verId) {
+        res.status(404).json({ error: 'Scheduled session not found in target timetable version.' });
+        return;
+      }
+
+      const [
+        [sec],
+        [inst],
+        allDepts,
+        allFac,
+        allFacSub,
+        allAvail,
+        allRooms,
+        allLabs,
+        allSlots,
+        allVersions,
+        allEntries,
+        allSecs,
+        approvedOnDate,
+      ] = await Promise.all([
+        db.select().from(sections).where(eq(sections.id, version.sectionId)).limit(1),
+        db.select().from(institutions).limit(1),
+        db.select().from(departments),
+        db.select().from(faculty),
+        db.select().from(facultySubjects),
+        db.select().from(facultyAvailability),
+        db.select().from(classrooms),
+        db.select().from(laboratories),
+        db.select().from(timeSlots),
+        db.select().from(timetableVersions),
+        db.select().from(timetableEntries),
+        db.select().from(sections),
+        db
+          .select()
+          .from(scheduleAdjustments)
+          .where(
+            and(
+              eq(scheduleAdjustments.effectiveDate, dateStr),
+              eq(scheduleAdjustments.status, 'APPROVED'),
+            ),
+          ),
+      ]);
+
+      const activeVersionIds = selectLatestActiveVersionIds(
+        allVersions.map((v) => ({
+          id: v.id,
+          sectionId: v.sectionId,
+          versionNumber: v.versionNumber,
+          status: v.status as TimetableStatus,
+        })),
+      );
+      const verMap = new Map(allVersions.map((v) => [v.id, v]));
+      const secMap = new Map(allSecs.map((s) => [s.id, s]));
+      const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+
+      const allActiveEntries = allEntries
+        .filter((e) => activeVersionIds.has(e.timetableVersionId))
+        .map((e) => {
+          const v = verMap.get(e.timetableVersionId)!;
+          return {
+            timetableVersionId: e.timetableVersionId,
+            sectionId: v.sectionId,
+            sectionName: secMap.get(v.sectionId)?.name ?? '',
+            dayOfWeek: e.dayOfWeek as DayOfWeek,
+            slotNumber: e.slotNumber,
+            durationSlots: e.durationSlots,
+            facultyId: e.facultyId,
+            classroomId: e.classroomId,
+            laboratoryId: e.laboratoryId,
+          };
+        });
+
+      const targetEntry = {
+        timetableVersionId: version.id,
+        sectionId: version.sectionId,
+        sectionName: sec?.name ?? '',
+        departmentId: version.departmentId,
+        studentCount: sec?.studentCount ?? 60,
+        dayOfWeek: entry.dayOfWeek as DayOfWeek,
+        slotNumber: entry.slotNumber,
+        durationSlots: entry.durationSlots,
+        subjectId: entry.subjectId,
+        entryType: entry.entryType as 'THEORY' | 'PRACTICAL' | 'TUTORIAL' | 'FIXED_EVENT',
+        originalFacultyId: entry.facultyId,
+        classroomId: entry.classroomId,
+        laboratoryId: entry.laboratoryId,
+      };
+
+      const normalizedApprovals = approvedOnDate.map((a) => ({
+        id: a.id,
+        effectiveDate: a.effectiveDate,
+        adjustmentType: a.adjustmentType as AdjustmentType,
+        sectionId: a.sectionId,
+        originalDay: a.originalDay as DayOfWeek,
+        originalSlot: a.originalSlot,
+        targetDay: a.targetDay as DayOfWeek | null,
+        targetSlot: a.targetSlot,
+        durationSlots: a.durationSlots,
+        originalFacultyId: a.originalFacultyId,
+        replacementFacultyId: a.replacementFacultyId,
+        targetClassroomId: a.targetClassroomId,
+        targetLaboratoryId: a.targetLaboratoryId,
+      }));
+
+      const rankedFaculty = rankSubstituteCandidates({
+        targetEntry,
+        effectiveDate: dateStr,
+        facultyList: allFac.map((f) => ({
+          ...f,
+          departmentCode: deptMap.get(f.departmentId)?.code ?? '',
+        })),
+        facultySubjectMappings: allFacSub.map((fs) => ({
+          facultyId: fs.facultyId,
+          subjectId: fs.subjectId,
+        })),
+        facultyAvailability: allAvail.map((a) => ({
+          facultyId: a.facultyId,
+          dayOfWeek: a.dayOfWeek as DayOfWeek,
+          slotNumber: a.slotNumber,
+          isAvailable: a.isAvailable,
+        })),
+        allActiveEntries,
+        approvedAdjustmentsOnDate: normalizedApprovals,
+      });
+
+      const workingDays = ((inst?.workingDays as DayOfWeek[]) ?? ['MON', 'TUE', 'WED', 'THU', 'FRI']).filter((d) =>
+        ['MON', 'TUE', 'WED', 'THU', 'FRI'].includes(d),
+      );
+
+      const rescheduleSlots = findRescheduleSlots({
+        targetEntry,
+        effectiveDate: dateStr,
+        workingDays: workingDays.length > 0 ? workingDays : ['MON', 'TUE', 'WED', 'THU', 'FRI'],
+        timeSlots: allSlots.map((s) => ({
+          slotNumber: s.slotNumber,
+          label: s.label,
+          isBreak: s.isBreak,
+          isUndesirable: s.isUndesirable,
+        })),
+        classrooms: allRooms.map((r) => ({
+          id: r.id,
+          code: r.roomNumber,
+          name: `${r.building} · ${r.roomNumber}`,
+          capacity: r.capacity,
+          isLab: false,
+          departmentId: r.departmentId,
+          isShared: r.isShared,
+        })),
+        laboratories: allLabs.map((l) => ({
+          id: l.id,
+          code: l.labCode,
+          name: l.name,
+          capacity: l.capacity,
+          isLab: true,
+          labType: l.labType,
+          departmentId: l.departmentId,
+          isShared: l.isShared,
+        })),
+        facultyAvailability: allAvail.map((a) => ({
+          facultyId: a.facultyId,
+          dayOfWeek: a.dayOfWeek as DayOfWeek,
+          slotNumber: a.slotNumber,
+          isAvailable: a.isAvailable,
+        })),
+        allActiveEntries,
+        approvedAdjustmentsOnDate: normalizedApprovals,
+      });
+
+      // Compatible classrooms for Room Swap at the original day/slot
+      const compatibleRooms = (entry.entryType === 'PRACTICAL' ? allLabs : allRooms)
+        .filter((r) => r.capacity >= (sec?.studentCount ?? 0))
+        .map((r) => {
+          const isLab = entry.entryType === 'PRACTICAL';
+          const occupied = allActiveEntries.some(
+            (e) =>
+              e.dayOfWeek === entry.dayOfWeek &&
+              e.slotNumber === entry.slotNumber &&
+              (isLab ? e.laboratoryId === r.id : e.classroomId === r.id),
+          );
+          return {
+            id: r.id,
+            code: 'labCode' in r ? r.labCode : r.roomNumber,
+            name: 'name' in r ? r.name : `${r.building} · ${r.roomNumber}`,
+            capacity: r.capacity,
+            isLab,
+            isFree: !occupied,
+          };
+        });
+
+      res.json({ rankedFaculty, rescheduleSlots, compatibleRooms });
+    } catch (err) {
+      console.error('Substitution candidate lookup failed:', err);
+      res.status(500).json({ error: 'Unable to compute ranked substitution candidates.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/substitutions',
+  requireAuth,
+  requireRoles('FACULTY', 'DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const {
+        versionId,
+        entryId,
+        adjustmentType,
+        effectiveDate,
+        replacementFacultyId,
+        targetDay,
+        targetSlot,
+        targetClassroomId,
+        targetLaboratoryId,
+        reason,
+        approveImmediately,
+      } = req.body ?? {};
+
+      const verId = Number(versionId);
+      const entId = Number(entryId);
+      if (!verId || !entId || !adjustmentType || !effectiveDate || !String(reason || '').trim()) {
+        res.status(400).json({
+          error: 'Timetable version, session, adjustment type, effective date, and reason are required.',
+        });
+        return;
+      }
+
+      const [version] = await db
+        .select()
+        .from(timetableVersions)
+        .where(eq(timetableVersions.id, verId))
+        .limit(1);
+      const [entry] = await db
+        .select()
+        .from(timetableEntries)
+        .where(eq(timetableEntries.id, entId))
+        .limit(1);
+
+      if (!version || !entry || entry.timetableVersionId !== verId) {
+        res.status(404).json({ error: 'Target scheduled session not found.' });
+        return;
+      }
+
+      if (
+        (u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') &&
+        version.departmentId !== u.departmentId
+      ) {
+        res.status(403).json({ error: 'Department roles may only manage adjustments for their department.' });
+        return;
+      }
+
+      if (adjustmentType === 'SUBSTITUTION' && !replacementFacultyId) {
+        res.status(400).json({ error: 'Replacement faculty member is required for a substitution.' });
+        return;
+      }
+      if (adjustmentType === 'RESCHEDULE' && (!targetDay || !targetSlot)) {
+        res.status(400).json({ error: 'Target day and slot are required for a reschedule.' });
+        return;
+      }
+
+      const canApprove = ['DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'].includes(
+        u.roleCode,
+      );
+      const willApprove = Boolean(approveImmediately) && canApprove;
+
+      const [created] = await db
+        .insert(scheduleAdjustments)
+        .values({
+          timetableVersionId: version.id,
+          timetableEntryId: entry.id,
+          departmentId: version.departmentId,
+          sectionId: version.sectionId,
+          adjustmentType: String(adjustmentType),
+          effectiveDate: String(effectiveDate),
+          originalDay: entry.dayOfWeek,
+          originalSlot: entry.slotNumber,
+          durationSlots: entry.durationSlots,
+          subjectId: entry.subjectId,
+          originalFacultyId: entry.facultyId,
+          replacementFacultyId: replacementFacultyId ? Number(replacementFacultyId) : null,
+          targetDay: targetDay ? String(targetDay) : entry.dayOfWeek,
+          targetSlot: targetSlot ? Number(targetSlot) : entry.slotNumber,
+          targetClassroomId: targetClassroomId ? Number(targetClassroomId) : entry.classroomId,
+          targetLaboratoryId: targetLaboratoryId ? Number(targetLaboratoryId) : entry.laboratoryId,
+          reason: String(reason).trim(),
+          status: willApprove ? 'APPROVED' : 'PENDING_APPROVAL',
+          requestedById: u.id,
+          reviewedById: willApprove ? u.id : null,
+          reviewRemarks: willApprove ? 'Approved directly upon conflict verification.' : '',
+          reviewedAt: willApprove ? new Date() : null,
+        })
+        .returning();
+
+      await recordAudit(
+        req,
+        willApprove ? 'SUBSTITUTION_APPROVED' : 'SUBSTITUTION_REQUESTED',
+        'schedule_adjustment',
+        created.id,
+        {
+          adjustmentType: created.adjustmentType,
+          effectiveDate: created.effectiveDate,
+          sectionId: created.sectionId,
+        },
+      );
+
+      if (willApprove) {
+        await dispatchAdjustmentNotifications(created.id);
+      }
+
+      res.status(201).json({ adjustment: created });
+    } catch (err) {
+      console.error('Create substitution failed:', err);
+      res.status(500).json({ error: 'Unable to create schedule adjustment request.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/substitutions/:id/decision',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const adjId = Number(req.params.id);
+      const { action, remarks } = req.body ?? {};
+      if (!['APPROVE', 'REJECT'].includes(String(action))) {
+        res.status(400).json({ error: 'Action must be APPROVE or REJECT.' });
+        return;
+      }
+      if (action === 'REJECT' && !String(remarks || '').trim()) {
+        res.status(400).json({ error: 'Remarks are required when rejecting a schedule adjustment.' });
+        return;
+      }
+
+      const [existing] = await db
+        .select()
+        .from(scheduleAdjustments)
+        .where(eq(scheduleAdjustments.id, adjId))
+        .limit(1);
+      if (!existing) {
+        res.status(404).json({ error: 'Schedule adjustment not found.' });
+        return;
+      }
+      if (
+        (u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') &&
+        existing.departmentId !== u.departmentId
+      ) {
+        res.status(403).json({ error: 'Access restricted to your assigned department.' });
+        return;
+      }
+
+      const nextStatus = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+      const [updated] = await db
+        .update(scheduleAdjustments)
+        .set({
+          status: nextStatus,
+          reviewedById: u.id,
+          reviewRemarks: String(remarks || (action === 'APPROVE' ? 'Approved.' : '')).trim(),
+          reviewedAt: new Date(),
+        })
+        .where(eq(scheduleAdjustments.id, adjId))
+        .returning();
+
+      await recordAudit(
+        req,
+        action === 'APPROVE' ? 'SUBSTITUTION_APPROVED' : 'SUBSTITUTION_REJECTED',
+        'schedule_adjustment',
+        adjId,
+        { remarks: updated.reviewRemarks, effectiveDate: updated.effectiveDate },
+      );
+
+      if (nextStatus === 'APPROVED') {
+        await dispatchAdjustmentNotifications(adjId);
+      }
+
+      res.json({ adjustment: updated });
+    } catch (err) {
+      console.error('Substitution decision failed:', err);
+      res.status(500).json({ error: 'Unable to record adjustment decision.' });
+    }
+  },
+);
+
+async function dispatchAdjustmentNotifications(adjustmentId: number) {
+  const [adj] = await db
+    .select()
+    .from(scheduleAdjustments)
+    .where(eq(scheduleAdjustments.id, adjustmentId))
+    .limit(1);
+  if (!adj) return;
+
+  const [[sec], [subj], allFac, secStudents] = await Promise.all([
+    db.select().from(sections).where(eq(sections.id, adj.sectionId)).limit(1),
+    adj.subjectId
+      ? db.select().from(subjects).where(eq(subjects.id, adj.subjectId)).limit(1)
+      : Promise.resolve([undefined]),
+    db.select().from(faculty),
+    db.select().from(students).where(eq(students.sectionId, adj.sectionId)),
+  ]);
+
+  const facMap = new Map(allFac.map((f) => [f.id, f]));
+  const origFac = adj.originalFacultyId ? facMap.get(adj.originalFacultyId) : undefined;
+  const repFac = adj.replacementFacultyId ? facMap.get(adj.replacementFacultyId) : undefined;
+
+  const recipientUserIds = new Set<number>();
+  for (const st of secStudents) {
+    if (st.userId) recipientUserIds.add(st.userId);
+  }
+  if (origFac?.userId) recipientUserIds.add(origFac.userId);
+  if (repFac?.userId) recipientUserIds.add(repFac.userId);
+
+  const label = `${subj?.code ?? 'Session'} (${sec?.name ?? 'Section'}) on ${adj.effectiveDate}`;
+  const detailMsg =
+    adj.adjustmentType === 'SUBSTITUTION'
+      ? `${repFac?.fullName ?? 'Substitute'} will cover ${origFac?.fullName ?? 'regular faculty'} at ${adj.originalDay} Slot ${adj.originalSlot}.`
+      : adj.adjustmentType === 'RESCHEDULE'
+        ? `Moved from ${adj.originalDay} Slot ${adj.originalSlot} to ${adj.targetDay} Slot ${adj.targetSlot}.`
+        : adj.adjustmentType === 'CANCELLATION'
+          ? `Session at ${adj.originalDay} Slot ${adj.originalSlot} is cancelled (${adj.reason}).`
+          : `Room updated for ${adj.originalDay} Slot ${adj.originalSlot}.`;
+
+  for (const uid of recipientUserIds) {
+    await db.insert(notifications).values({
+      recipientUserId: uid,
+      title: `Schedule Update: ${label}`,
+      message: detailMsg,
+      category: 'SCHEDULE_CHANGE',
+      relatedVersionId: adj.timetableVersionId,
+    });
+  }
+}

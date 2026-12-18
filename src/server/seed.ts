@@ -15,6 +15,7 @@ import {
   laboratories,
   notifications,
   roles,
+  scheduleAdjustments,
   sections,
   semesters,
   students,
@@ -43,6 +44,7 @@ export async function ensureSeedData(): Promise<void> {
 async function runSeed(): Promise<void> {
   const existingInstitutions = await db.select().from(institutions).limit(1);
   if (existingInstitutions.length > 0) {
+    await ensureSampleAdjustments();
     return;
   }
 
@@ -761,4 +763,90 @@ async function runSeed(): Promise<void> {
 
   // Verify user count in DB
   await db.select({ id: users.id }).from(users).where(eq(users.isActive, true)).limit(1);
+  await ensureSampleAdjustments();
+}
+
+async function ensureSampleAdjustments(): Promise<void> {
+  const existing = await db.select({ id: scheduleAdjustments.id }).from(scheduleAdjustments).limit(1);
+  if (existing.length > 0) return;
+
+  const published = await db
+    .select()
+    .from(timetableVersions)
+    .where(eq(timetableVersions.status, 'PUBLISHED'))
+    .limit(1);
+  if (published.length === 0) return;
+
+  const pubVer = published[0];
+  const entries = await db
+    .select()
+    .from(timetableEntries)
+    .where(eq(timetableEntries.timetableVersionId, pubVer.id));
+  const theoryEntries = entries.filter((e) => e.entryType === 'THEORY' && e.facultyId && e.subjectId);
+  if (theoryEntries.length === 0) return;
+
+  const allFac = await db.select().from(faculty).where(eq(faculty.departmentId, pubVer.departmentId));
+  const allUsers = await db.select().from(users);
+  const hodUser = allUsers.find((u) => u.uid === 'demo-hod-cse') ?? allUsers[0];
+  const coordUser = allUsers.find((u) => u.uid === 'demo-dept-cse') ?? allUsers[0];
+  if (!hodUser || !coordUser) return;
+
+  const firstEntry = theoryEntries[0];
+  const subFaculty = allFac.find((f) => f.id !== firstEntry.facultyId) ?? allFac[0];
+
+  const today = new Date();
+  const nextDate = new Date(today.getTime() + 86400000).toISOString().slice(0, 10);
+  const futureDate = new Date(today.getTime() + 3 * 86400000).toISOString().slice(0, 10);
+
+  if (subFaculty && subFaculty.id !== firstEntry.facultyId) {
+    await db.insert(scheduleAdjustments).values({
+      timetableVersionId: pubVer.id,
+      timetableEntryId: firstEntry.id,
+      departmentId: pubVer.departmentId,
+      sectionId: pubVer.sectionId,
+      adjustmentType: 'SUBSTITUTION',
+      effectiveDate: nextDate,
+      originalDay: firstEntry.dayOfWeek,
+      originalSlot: firstEntry.slotNumber,
+      durationSlots: firstEntry.durationSlots,
+      subjectId: firstEntry.subjectId,
+      originalFacultyId: firstEntry.facultyId,
+      replacementFacultyId: subFaculty.id,
+      targetDay: firstEntry.dayOfWeek,
+      targetSlot: firstEntry.slotNumber,
+      targetClassroomId: firstEntry.classroomId,
+      reason: 'Academic conference travel coverage approved by HOD.',
+      status: 'APPROVED',
+      requestedById: coordUser.id,
+      reviewedById: hodUser.id,
+      reviewRemarks: 'Verified zero conflict across CSE and shared rooms.',
+      reviewedAt: new Date(),
+    });
+  }
+
+  const secondEntry = theoryEntries[1] ?? firstEntry;
+  const altSub = allFac.find((f) => f.id !== secondEntry.facultyId);
+  if (altSub) {
+    await db.insert(scheduleAdjustments).values({
+      timetableVersionId: pubVer.id,
+      timetableEntryId: secondEntry.id,
+      departmentId: pubVer.departmentId,
+      sectionId: pubVer.sectionId,
+      adjustmentType: 'SUBSTITUTION',
+      effectiveDate: futureDate,
+      originalDay: secondEntry.dayOfWeek,
+      originalSlot: secondEntry.slotNumber,
+      durationSlots: secondEntry.durationSlots,
+      subjectId: secondEntry.subjectId,
+      originalFacultyId: secondEntry.facultyId,
+      replacementFacultyId: altSub.id,
+      targetDay: secondEntry.dayOfWeek,
+      targetSlot: secondEntry.slotNumber,
+      targetClassroomId: secondEntry.classroomId,
+      reason: 'NBA accreditation committee audit duty.',
+      status: 'PENDING_APPROVAL',
+      requestedById: coordUser.id,
+      reviewRemarks: '',
+    });
+  }
 }
