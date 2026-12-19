@@ -1,4 +1,5 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { Analytics } from '@vercel/analytics/react';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { AppShell } from './components/AppShell.tsx';
 import { LoginPage } from './pages/LoginPage.tsx';
@@ -69,6 +70,7 @@ export default function App() {
       <AuthProvider>
         <AuthenticatedRoutes />
       </AuthProvider>
+      <Analytics />
     </BrowserRouter>
   );
 }
