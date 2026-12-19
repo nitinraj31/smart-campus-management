@@ -1,13 +1,20 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Maximize2,
   Minimize2,
+  Move,
   Plus,
   Trash2,
   X,
 } from 'lucide-react';
 import type { ConflictItem, DayOfWeek, ScheduleEntryCandidate } from '../domain/types.ts';
+import {
+  evaluateSlotSwap,
+  getRoomAvailabilityChips,
+  type BusySlotRef,
+} from '../domain/gridSwapValidator.ts';
 import {
   exportTimetableCsv,
   exportTimetableExcel,
@@ -42,6 +49,13 @@ export interface GridEditorOptions {
   laboratories: Array<{ id: number; labCode: string; name: string; capacity: number }>;
 }
 
+export interface CrossSectionOccupancyContext {
+  externalBusyFaculty: BusySlotRef[];
+  externalBusyRooms: BusySlotRef[];
+  externalBusyLabs: BusySlotRef[];
+  facultyUnavailableSlots: Array<{ facultyId: number; dayOfWeek: DayOfWeek; slotNumber: number }>;
+}
+
 interface TimetableGridProps {
   title: string;
   subtitle: string;
@@ -49,6 +63,8 @@ interface TimetableGridProps {
   entries: GridEntryItem[];
   conflicts?: ConflictItem[];
   editable?: boolean;
+  studentCount?: number;
+  crossSectionOccupancy?: CrossSectionOccupancyContext;
   editorOptions?: GridEditorOptions;
   onChangeEntries?: (next: GridEntryItem[]) => void;
 }
@@ -68,11 +84,18 @@ export function TimetableGrid({
   entries,
   conflicts = [],
   editable = false,
+  studentCount = 60,
+  crossSectionOccupancy,
   editorOptions,
   onChangeEntries,
 }: TimetableGridProps) {
   const [fullscreen, setFullscreen] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [hoverCell, setHoverCell] = useState<{ day: DayOfWeek; slotNumber: number } | null>(null);
+  const [swapFeedback, setSwapFeedback] = useState<{
+    severity: 'SAFE' | 'WARNING' | 'BLOCKED';
+    reason: string;
+  } | null>(null);
   const [modalTarget, setModalTarget] = useState<{
     day: DayOfWeek;
     slotNumber: number;
@@ -123,11 +146,62 @@ export function TimetableGrid({
     setModalTarget({ day, slotNumber, entryIndex });
   };
 
+  const dragEvaluation = useMemo(() => {
+    if (dragIndex === null || !hoverCell) return null;
+    return evaluateSlotSwap({
+      entries,
+      dragIndex,
+      targetDay: hoverCell.day,
+      targetSlot: hoverCell.slotNumber,
+      studentCount,
+      externalBusyFaculty: crossSectionOccupancy?.externalBusyFaculty,
+      externalBusyRooms: crossSectionOccupancy?.externalBusyRooms,
+      externalBusyLabs: crossSectionOccupancy?.externalBusyLabs,
+      facultyUnavailableSlots: crossSectionOccupancy?.facultyUnavailableSlots,
+    });
+  }, [dragIndex, hoverCell, entries, studentCount, crossSectionOccupancy]);
+
+  const modalRoomChips = useMemo(() => {
+    if (!modalTarget || !editorOptions) return null;
+    return getRoomAvailabilityChips({
+      classrooms: editorOptions.classrooms,
+      laboratories: editorOptions.laboratories,
+      entries,
+      excludeEntryIndex: modalTarget.entryIndex,
+      targetDay: modalTarget.day,
+      targetSlot: modalTarget.slotNumber,
+      durationSlots: formState.durationSlots,
+      studentCount,
+      externalBusyRooms: crossSectionOccupancy?.externalBusyRooms,
+      externalBusyLabs: crossSectionOccupancy?.externalBusyLabs,
+    });
+  }, [modalTarget, editorOptions, entries, formState.durationSlots, studentCount, crossSectionOccupancy]);
+
   const handleDropCell = (day: DayOfWeek, slotNumber: number) => {
     if (!editable || !onChangeEntries || dragIndex === null) return;
     const dragged = entries[dragIndex];
     if (!dragged || dragged.entryType === 'FIXED_EVENT') {
       setDragIndex(null);
+      setHoverCell(null);
+      return;
+    }
+
+    const evaluation = evaluateSlotSwap({
+      entries,
+      dragIndex,
+      targetDay: day,
+      targetSlot: slotNumber,
+      studentCount,
+      externalBusyFaculty: crossSectionOccupancy?.externalBusyFaculty,
+      externalBusyRooms: crossSectionOccupancy?.externalBusyRooms,
+      externalBusyLabs: crossSectionOccupancy?.externalBusyLabs,
+      facultyUnavailableSlots: crossSectionOccupancy?.facultyUnavailableSlots,
+    });
+
+    if (evaluation.severity === 'BLOCKED') {
+      setSwapFeedback({ severity: 'BLOCKED', reason: evaluation.reason });
+      setDragIndex(null);
+      setHoverCell(null);
       return;
     }
 
@@ -143,6 +217,7 @@ export function TimetableGrid({
       const target = next[targetIdx];
       if (target.entryType === 'FIXED_EVENT') {
         setDragIndex(null);
+        setHoverCell(null);
         return;
       }
       const origDay = dragged.dayOfWeek;
@@ -153,6 +228,11 @@ export function TimetableGrid({
       next[dragIndex] = { ...dragged, dayOfWeek: day, slotNumber };
     }
     setDragIndex(null);
+    setHoverCell(null);
+    setSwapFeedback({
+      severity: evaluation.severity,
+      reason: evaluation.reason,
+    });
     onChangeEntries(next);
   };
 
@@ -244,6 +324,49 @@ export function TimetableGrid({
         </div>
       </div>
 
+      {/* Live Drag-and-Drop Swap Warning / Confirmation Bar */}
+      {editable && (dragEvaluation || swapFeedback) && (
+        <div
+          aria-live="polite"
+          className={`px-4 py-2 border-b text-xs flex items-center justify-between gap-3 no-print ${
+            (dragEvaluation ?? swapFeedback)!.severity === 'SAFE'
+              ? 'bg-[#ECFDF3] border-[#ABEFC6] text-[#027A48]'
+              : 'bg-[#FEF3F2] border-[#FECDCA] text-[#B42318]'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {(dragEvaluation ?? swapFeedback)!.severity === 'SAFE' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            <span>
+              <strong>
+                {dragEvaluation ? 'Swap Preview:' : 'Last Swap:'}
+              </strong>{' '}
+              {(dragEvaluation ?? swapFeedback)!.reason}
+            </span>
+          </div>
+          {!dragEvaluation && swapFeedback && (
+            <button
+              type="button"
+              onClick={() => setSwapFeedback(null)}
+              className="text-[11px] font-medium underline"
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+      {editable && !dragEvaluation && !swapFeedback && (
+        <div className="px-4 py-2 border-b border-[#E4E7EC] bg-[#F8FAFC] text-[11px] text-[#475467] flex items-center gap-2 no-print">
+          <Move className="w-3.5 h-3.5 text-[#355C7D]" />
+          <span>
+            Drag any class card onto another slot to move or swap with live cross-section clash alerts, or click a cell for inline room availability chips.
+          </span>
+        </div>
+      )}
+
       {/* Grid Table */}
       <div className="overflow-x-auto">
         <table className="w-full border-collapse min-w-[580px] table-fixed text-left">
@@ -298,13 +421,35 @@ export function TimetableGrid({
                       );
 
                     const hasConflict = conflictSet.has(`${day.key}:${slot.slotNumber}`);
+                    const isHoveredDrop =
+                      editable &&
+                      dragIndex !== null &&
+                      hoverCell?.day === day.key &&
+                      hoverCell?.slotNumber === slot.slotNumber;
+                    const hoverTone = isHoveredDrop
+                      ? dragEvaluation?.safe
+                        ? 'ring-2 ring-inset ring-[#168C88] bg-[#F0FDF9]'
+                        : 'ring-2 ring-inset ring-[#F04438] bg-[#FEF3F2]'
+                      : '';
 
                     return (
                       <td
                         key={day.key}
-                        onDragOver={editable ? (e) => e.preventDefault() : undefined}
+                        onDragOver={
+                          editable
+                            ? (e) => {
+                                e.preventDefault();
+                                if (
+                                  hoverCell?.day !== day.key ||
+                                  hoverCell?.slotNumber !== slot.slotNumber
+                                ) {
+                                  setHoverCell({ day: day.key, slotNumber: slot.slotNumber });
+                                }
+                              }
+                            : undefined
+                        }
                         onDrop={editable ? () => handleDropCell(day.key, slot.slotNumber) : undefined}
-                        className={`p-1.5 border-r border-[#E4E7EC] last:border-r-0 min-h-[84px] transition-colors ${
+                        className={`p-1.5 border-r border-[#E4E7EC] last:border-r-0 min-h-[84px] transition-colors ${hoverTone} ${
                           hasConflict
                             ? 'bg-[#FEF3F2]'
                             : editable
@@ -341,7 +486,14 @@ export function TimetableGrid({
                                   key={`${idx}-${slot.slotNumber}`}
                                   type="button"
                                   draggable={editable && !isFixed && !isContinuation}
-                                  onDragStart={() => setDragIndex(idx)}
+                                  onDragStart={() => {
+                                    setDragIndex(idx);
+                                    setSwapFeedback(null);
+                                  }}
+                                  onDragEnd={() => {
+                                    setDragIndex(null);
+                                    setHoverCell(null);
+                                  }}
                                   onClick={() =>
                                     editable && !isFixed
                                       ? openModal(day.key, entry.slotNumber, idx)
@@ -505,11 +657,49 @@ export function TimetableGrid({
               </div>
 
               {formState.roomMode === 'CLASSROOM' ? (
-                <div>
-                  <label className="block text-xs font-medium text-[#202A36] mb-1">
-                    Classroom
-                  </label>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-xs font-medium text-[#202A36]">
+                      Classroom &amp; Live Availability Chips
+                    </label>
+                    <span className="text-[11px] text-[#667085] font-mono tabular-nums">
+                      Section size: {studentCount}
+                    </span>
+                  </div>
+                  {modalRoomChips && (
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Inline classroom availability chips">
+                      {modalRoomChips.classroomChips.map((chip) => {
+                        const selected = formState.classroomId === chip.id;
+                        const statusText = !chip.isFreeInstitutionWide
+                          ? `Busy (${chip.conflictSource})`
+                          : !chip.fitsCapacity
+                            ? `Small (${chip.capacity})`
+                            : 'Free';
+                        return (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            onClick={() => setFormState((s) => ({ ...s, classroomId: chip.id }))}
+                            className={`px-2.5 py-1.5 rounded-md border text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
+                              selected
+                                ? 'bg-[#142B4A] text-white border-[#142B4A]'
+                                : chip.isFreeInstitutionWide && chip.fitsCapacity
+                                  ? 'bg-[#ECFDF3] text-[#027A48] border-[#ABEFC6] hover:bg-[#D1FADF]'
+                                  : 'bg-[#FEF3F2] text-[#B42318] border-[#FECDCA] hover:bg-[#FEE4E2]'
+                            }`}
+                          >
+                            <span className="font-mono font-semibold">{chip.code}</span>
+                            <span className="opacity-85">· Cap {chip.capacity}</span>
+                            <span className="text-[10px] underline-offset-2 font-semibold">
+                              [{statusText}]
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   <select
+                    aria-label="Classroom selector"
                     value={formState.classroomId}
                     onChange={(e) =>
                       setFormState((s) => ({ ...s, classroomId: Number(e.target.value) }))
@@ -524,11 +714,47 @@ export function TimetableGrid({
                   </select>
                 </div>
               ) : (
-                <div>
-                  <label className="block text-xs font-medium text-[#202A36] mb-1">
-                    Laboratory
-                  </label>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-xs font-medium text-[#202A36]">
+                      Laboratory &amp; Live Availability Chips
+                    </label>
+                    <span className="text-[11px] text-[#667085] font-mono tabular-nums">
+                      Section size: {studentCount}
+                    </span>
+                  </div>
+                  {modalRoomChips && (
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Inline laboratory availability chips">
+                      {modalRoomChips.laboratoryChips.map((chip) => {
+                        const selected = formState.laboratoryId === chip.id;
+                        const statusText = !chip.isFreeInstitutionWide
+                          ? `Busy (${chip.conflictSource})`
+                          : !chip.fitsCapacity
+                            ? `Small (${chip.capacity})`
+                            : 'Free';
+                        return (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            onClick={() => setFormState((s) => ({ ...s, laboratoryId: chip.id }))}
+                            className={`px-2.5 py-1.5 rounded-md border text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
+                              selected
+                                ? 'bg-[#142B4A] text-white border-[#142B4A]'
+                                : chip.isFreeInstitutionWide && chip.fitsCapacity
+                                  ? 'bg-[#ECFDF3] text-[#027A48] border-[#ABEFC6] hover:bg-[#D1FADF]'
+                                  : 'bg-[#FEF3F2] text-[#B42318] border-[#FECDCA] hover:bg-[#FEE4E2]'
+                            }`}
+                          >
+                            <span className="font-mono font-semibold">{chip.code}</span>
+                            <span className="opacity-85">· Cap {chip.capacity}</span>
+                            <span className="text-[10px] font-semibold">[{statusText}]</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   <select
+                    aria-label="Laboratory selector"
                     value={formState.laboratoryId}
                     onChange={(e) =>
                       setFormState((s) => ({ ...s, laboratoryId: Number(e.target.value) }))

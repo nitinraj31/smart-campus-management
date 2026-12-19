@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Calendar, Plus, X } from 'lucide-react';
+import { Calendar, Plus, QrCode, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../services/api.ts';
+import { RoomDoorModal } from '../components/RoomDoorScheduleModal.tsx';
 
 interface ResourcePayload {
   departments: Array<{ id: number; code: string; name: string; building: string; headName: string }>;
@@ -27,6 +28,9 @@ export function ResourcesPage() {
   const [selectedFacultyId, setSelectedFacultyId] = useState<number>(0);
   const [banner, setBanner] = useState<string | null>(null);
   const [modal, setModal] = useState<string | null>(null);
+  const [doorTarget, setDoorTarget] = useState<{ kind: 'CLASSROOM' | 'LABORATORY'; id: number } | null>(
+    null,
+  );
 
   // Simple controlled form states
   const [deptForm, setDeptForm] = useState({ code: '', name: '', building: '', headName: '' });
@@ -154,7 +158,7 @@ export function ResourcesPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 no-print">
         <div>
           <h1 className="text-xl font-bold text-[#142B4A]">
             Institutional & Department Academic Resources
@@ -166,7 +170,7 @@ export function ResourcesPage() {
       </div>
 
       {banner && (
-        <div className="p-3 rounded-md bg-[#ECFDF3] border border-[#ABEFC6] text-xs text-[#027A48] flex justify-between">
+        <div className="p-3 rounded-md bg-[#ECFDF3] border border-[#ABEFC6] text-xs text-[#027A48] flex justify-between no-print">
           <span>{banner}</span>
           <button type="button" onClick={() => setBanner(null)}>
             <X className="w-3.5 h-3.5" />
@@ -174,7 +178,7 @@ export function ResourcesPage() {
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-white border border-[#E4E7EC] rounded-lg w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-white border border-[#E4E7EC] rounded-lg w-fit no-print">
         {(
           [
             ['FACULTY', 'Faculty & Availability'],
@@ -391,7 +395,7 @@ export function ResourcesPage() {
 
       {/* CLASSROOMS & LABS */}
       {tab === 'ROOMS' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 no-print">
           <div className="bg-white border border-[#E4E7EC] rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-[#E4E7EC] flex items-center justify-between">
               <h2 className="text-sm font-semibold text-[#142B4A]">Classrooms</h2>
@@ -413,6 +417,7 @@ export function ResourcesPage() {
                   <th className="px-4 py-2.5">Building</th>
                   <th className="px-4 py-2.5">Capacity</th>
                   <th className="px-4 py-2.5">Scope</th>
+                  <th className="px-4 py-2.5 text-right">Door Card</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E4E7EC]">
@@ -422,6 +427,16 @@ export function ResourcesPage() {
                     <td className="px-4 py-3">{r.building}</td>
                     <td className="px-4 py-3 font-mono tabular-nums">{r.capacity} seats</td>
                     <td className="px-4 py-3">{r.isShared ? 'Shared Institutional' : 'Departmental'}</td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setDoorTarget({ kind: 'CLASSROOM', id: r.id })}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-[#D0D5DD] rounded text-[#142B4A] hover:bg-[#F5F7FA]"
+                      >
+                        <QrCode className="w-3 h-3" />
+                        <span>Door QR</span>
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -439,6 +454,7 @@ export function ResourcesPage() {
                   <th className="px-4 py-2.5">Laboratory</th>
                   <th className="px-4 py-2.5">Capacity</th>
                   <th className="px-4 py-2.5">Type</th>
+                  <th className="px-4 py-2.5 text-right">Door Card</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E4E7EC]">
@@ -448,6 +464,16 @@ export function ResourcesPage() {
                     <td className="px-4 py-3">{l.name}</td>
                     <td className="px-4 py-3 font-mono tabular-nums">{l.capacity} stations</td>
                     <td className="px-4 py-3">{l.labType}</td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setDoorTarget({ kind: 'LABORATORY', id: l.id })}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-[#D0D5DD] rounded text-[#142B4A] hover:bg-[#F5F7FA]"
+                      >
+                        <QrCode className="w-3 h-3" />
+                        <span>Door QR</span>
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -644,6 +670,8 @@ export function ResourcesPage() {
           </div>
         </div>
       )}
+
+      <RoomDoorModal target={doorTarget} onClose={() => setDoorTarget(null)} />
     </div>
   );
 }

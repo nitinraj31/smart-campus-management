@@ -14,7 +14,7 @@ interface ExportToolbarProps {
   label?: string;
   contextText?: string;
   onExportPdf: () => void;
-  onExportExcel: () => void;
+  onExportExcel?: () => void;
   onExportCsv: () => void;
   onPrint?: () => void;
   disabled?: boolean;
@@ -64,20 +64,22 @@ export function ExportToolbar({
           <span>{recentFormat === 'PDF' ? 'PDF Saved' : 'PDF'}</span>
         </button>
 
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => trigger('EXCEL', onExportExcel)}
-          aria-label={`${label} as Excel (.xlsx)`}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#202A36] bg-white border border-[#D0D5DD] rounded-md hover:bg-[#F5F7FA] disabled:opacity-50 whitespace-nowrap transition-colors"
-        >
-          {recentFormat === 'EXCEL' ? (
-            <Check className="w-3.5 h-3.5 text-[#027A48]" />
-          ) : (
-            <FileSpreadsheet className="w-3.5 h-3.5 text-[#027A48]" />
-          )}
-          <span>{recentFormat === 'EXCEL' ? 'Excel Saved' : 'Excel (.xlsx)'}</span>
-        </button>
+        {onExportExcel && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => trigger('EXCEL', onExportExcel)}
+            aria-label={`${label} as Excel (.xlsx)`}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#202A36] bg-white border border-[#D0D5DD] rounded-md hover:bg-[#F5F7FA] disabled:opacity-50 whitespace-nowrap transition-colors"
+          >
+            {recentFormat === 'EXCEL' ? (
+              <Check className="w-3.5 h-3.5 text-[#027A48]" />
+            ) : (
+              <FileSpreadsheet className="w-3.5 h-3.5 text-[#027A48]" />
+            )}
+            <span>{recentFormat === 'EXCEL' ? 'Excel Saved' : 'Excel (.xlsx)'}</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -144,20 +146,22 @@ export function ExportToolbar({
           <span>{recentFormat === 'PDF' ? 'PDF Exported' : 'Export PDF'}</span>
         </button>
 
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => trigger('EXCEL', onExportExcel)}
-          aria-label={`${label} as Excel (.xlsx)`}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#027A48] bg-[#ECFDF3] border border-[#ABEFC6] rounded-md hover:bg-[#D1FADF] disabled:opacity-50 whitespace-nowrap transition-colors"
-        >
-          {recentFormat === 'EXCEL' ? (
-            <Check className="w-3.5 h-3.5" />
-          ) : (
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-          )}
-          <span>{recentFormat === 'EXCEL' ? 'Excel Exported' : 'Export Excel (.xlsx)'}</span>
-        </button>
+        {onExportExcel && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => trigger('EXCEL', onExportExcel)}
+            aria-label={`${label} as Excel (.xlsx)`}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#027A48] bg-[#ECFDF3] border border-[#ABEFC6] rounded-md hover:bg-[#D1FADF] disabled:opacity-50 whitespace-nowrap transition-colors"
+          >
+            {recentFormat === 'EXCEL' ? (
+              <Check className="w-3.5 h-3.5" />
+            ) : (
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+            )}
+            <span>{recentFormat === 'EXCEL' ? 'Excel Exported' : 'Export Excel (.xlsx)'}</span>
+          </button>
+        )}
 
         <button
           type="button"

@@ -436,6 +436,78 @@ export const scheduleAdjustments = pgTable('schedule_adjustments', {
   reviewedAt: timestamp('reviewed_at'),
 });
 
+export const roomBookings = pgTable('room_bookings', {
+  id: serial('id').primaryKey(),
+  resourceKind: text('resource_kind').notNull(), // CLASSROOM | LABORATORY
+  classroomId: integer('classroom_id').references(() => classrooms.id, {
+    onDelete: 'cascade',
+  }),
+  laboratoryId: integer('laboratory_id').references(() => laboratories.id, {
+    onDelete: 'cascade',
+  }),
+  departmentId: integer('department_id').references(() => departments.id, {
+    onDelete: 'set null',
+  }),
+  bookingDate: text('booking_date').notNull(), // YYYY-MM-DD
+  dayOfWeek: text('day_of_week').notNull(), // MON | TUE | WED | THU | FRI
+  slotNumber: integer('slot_number').notNull(),
+  durationSlots: integer('duration_slots').default(1).notNull(),
+  purposeTitle: text('purpose_title').notNull(),
+  bookingType: text('booking_type').default('EXTRA_LECTURE').notNull(), // EXTRA_LECTURE | VIVA_SEMINAR | DEPT_MEETING | MAKEUP_LAB | WORKSHOP
+  expectedAttendees: integer('expected_attendees').default(30).notNull(),
+  status: text('status').default('PENDING_APPROVAL').notNull(), // PENDING_APPROVAL | APPROVED | REJECTED | CANCELLED
+  requestedById: integer('requested_by_id')
+    .references(() => users.id)
+    .notNull(),
+  reviewedById: integer('reviewed_by_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  notes: text('notes').default('').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  reviewedAt: timestamp('reviewed_at'),
+});
+
+export const facultyLeaveRequests = pgTable('faculty_leave_requests', {
+  id: serial('id').primaryKey(),
+  facultyId: integer('faculty_id')
+    .references(() => faculty.id, { onDelete: 'cascade' })
+    .notNull(),
+  departmentId: integer('department_id')
+    .references(() => departments.id, { onDelete: 'cascade' })
+    .notNull(),
+  leaveType: text('leave_type').default('CASUAL').notNull(), // CASUAL | MEDICAL | ACADEMIC_DUTY | CONFERENCE | PERSONAL
+  startDate: text('start_date').notNull(), // YYYY-MM-DD
+  endDate: text('end_date').notNull(), // YYYY-MM-DD
+  reason: text('reason').notNull(),
+  affectedSessionsCount: integer('affected_sessions_count').default(0).notNull(),
+  proposedCoverage: jsonb('proposed_coverage').$type<
+    Array<{
+      effectiveDate: string;
+      dayOfWeek: string;
+      slotNumber: number;
+      timetableVersionId: number;
+      timetableEntryId: number;
+      sectionId: number;
+      sectionName: string;
+      subjectCode: string;
+      subjectName: string;
+      replacementFacultyId: number | null;
+      replacementFacultyName: string | null;
+      action: 'SUBSTITUTE' | 'CANCEL';
+    }>
+  >(),
+  status: text('status').default('PENDING_APPROVAL').notNull(), // PENDING_APPROVAL | APPROVED | REJECTED | CANCELLED
+  requestedById: integer('requested_by_id')
+    .references(() => users.id)
+    .notNull(),
+  reviewedById: integer('reviewed_by_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  reviewRemarks: text('review_remarks').default('').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  reviewedAt: timestamp('reviewed_at'),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   roleAssignments: many(userRoleAssignments),
 }));

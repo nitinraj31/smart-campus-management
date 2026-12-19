@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
+import { QrCode } from 'lucide-react';
 import { apiFetch } from '../services/api.ts';
 import { TimetableGrid, type GridEntryItem, type GridSlotDef } from '../components/TimetableGrid.tsx';
+import { RoomDoorModal } from '../components/RoomDoorScheduleModal.tsx';
 
 type ViewMode = 'SECTION' | 'DEPARTMENT' | 'SEMESTER' | 'FACULTY' | 'CLASSROOM' | 'LABORATORY';
 
@@ -20,6 +22,9 @@ export function MultiViewExplorerPage() {
   const [resources, setResources] = useState<ExplorerResources | null>(null);
   const [slots, setSlots] = useState<GridSlotDef[]>([]);
   const [entries, setEntries] = useState<GridEntryItem[]>([]);
+  const [doorTarget, setDoorTarget] = useState<{ kind: 'CLASSROOM' | 'LABORATORY'; id: number } | null>(
+    null,
+  );
 
   useEffect(() => {
     apiFetch<ExplorerResources>('/api/resources').then((r) => {
@@ -99,58 +104,75 @@ export function MultiViewExplorerPage() {
         </div>
 
         {resources && (
-          <select
-            aria-label="Filter perspective target"
-            value={targetId}
-            onChange={(e) => setTargetId(Number(e.target.value))}
-            className="px-3 py-2 text-xs font-medium border border-[#D0D5DD] rounded-md bg-white min-w-[220px]"
-          >
-            {mode === 'SECTION' &&
-              resources.sections.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            {mode === 'DEPARTMENT' &&
-              resources.departments.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.code} — {d.name}
-                </option>
-              ))}
-            {mode === 'SEMESTER' &&
-              [3, 5].map((num) => (
-                <option key={num} value={num}>
-                  Semester {num}
-                </option>
-              ))}
-            {mode === 'FACULTY' &&
-              resources.allFaculty.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.fullName}
-                </option>
-              ))}
-            {mode === 'CLASSROOM' &&
-              resources.classrooms.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.roomNumber} · {c.building}
-                </option>
-              ))}
-            {mode === 'LABORATORY' &&
-              resources.laboratories.map((l) => (
-                <option key={l.id} value={l.id}>
-                  {l.labCode} — {l.name}
-                </option>
-              ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter perspective target"
+              value={targetId}
+              onChange={(e) => setTargetId(Number(e.target.value))}
+              className="px-3 py-2 text-xs font-medium border border-[#D0D5DD] rounded-md bg-white min-w-[220px]"
+            >
+              {mode === 'SECTION' &&
+                resources.sections.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              {mode === 'DEPARTMENT' &&
+                resources.departments.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.code} — {d.name}
+                  </option>
+                ))}
+              {mode === 'SEMESTER' &&
+                [3, 5].map((num) => (
+                  <option key={num} value={num}>
+                    Semester {num}
+                  </option>
+                ))}
+              {mode === 'FACULTY' &&
+                resources.allFaculty.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.fullName}
+                  </option>
+                ))}
+              {mode === 'CLASSROOM' &&
+                resources.classrooms.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.roomNumber} · {c.building}
+                  </option>
+                ))}
+              {mode === 'LABORATORY' &&
+                resources.laboratories.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.labCode} — {l.name}
+                  </option>
+                ))}
+            </select>
+
+            {(mode === 'CLASSROOM' || mode === 'LABORATORY') && targetId > 0 && (
+              <button
+                type="button"
+                onClick={() => setDoorTarget({ kind: mode, id: targetId })}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#142B4A] text-white rounded-md hover:bg-[#1E3D66]"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                <span>Print Door Card (QR)</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 
-      <TimetableGrid
-        title={`${mode.charAt(0) + mode.slice(1).toLowerCase()} Timetable Matrix`}
-        subtitle={publishedOnly ? 'Showing finally published timetables only' : 'Showing latest active departmental versions'}
-        slots={slots}
-        entries={entries}
-      />
+      <div className={doorTarget ? 'no-print' : ''}>
+        <TimetableGrid
+          title={`${mode.charAt(0) + mode.slice(1).toLowerCase()} Timetable Matrix`}
+          subtitle={publishedOnly ? 'Showing finally published timetables only' : 'Showing latest active departmental versions'}
+          slots={slots}
+          entries={entries}
+        />
+      </div>
+
+      <RoomDoorModal target={doorTarget} onClose={() => setDoorTarget(null)} />
     </div>
   );
 }

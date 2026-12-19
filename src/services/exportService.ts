@@ -19,6 +19,13 @@ import {
   type ExportGridSlot,
   type ExportTableDataset,
 } from '../domain/exportBuilders.ts';
+import {
+  IMPORT_SCHEMAS,
+  buildTemplateCsv,
+  type ImportEntityType,
+  type ImportValidationResult,
+} from '../domain/bulkImport.ts';
+import type { RolloverPlanResult } from '../domain/semesterRollover.ts';
 import type { ConflictItem, DayOfWeek } from '../domain/types.ts';
 
 function triggerCsvDownload(filename: string, csvContent: string) {
@@ -371,3 +378,429 @@ export function exportAnalyticsCsv(filenameBase: string, data: AnalyticsExportIn
   const csv = toCsvString(facultySheet.headers, facultySheet.rows);
   triggerCsvDownload(sanitizeExportFilename(filenameBase, 'csv'), csv);
 }
+
+export interface RoomFinderExportRow {
+  code: string;
+  name: string;
+  kind: string;
+  building: string;
+  capacity: number;
+  status: string;
+  occupiedBy: string;
+}
+
+export function exportRoomFinderCsv(filenameBase: string, rows: RoomFinderExportRow[]) {
+  const headers = ['Code', 'Name', 'Type', 'Building', 'Capacity', 'Status', 'Occupied By'];
+  const body = rows.map((r) => [r.code, r.name, r.kind, r.building, r.capacity, r.status, r.occupiedBy]);
+  triggerCsvDownload(sanitizeExportFilename(filenameBase, 'csv'), toCsvString(headers, body));
+}
+
+export function exportRoomFinderPdf(title: string, subtitle: string, rows: RoomFinderExportRow[]) {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  addPdfHeaderFooter(doc, title, subtitle);
+  autoTable(doc, {
+    startY: 78,
+    head: [['Code', 'Name', 'Type', 'Building', 'Capacity', 'Status', 'Occupied By']],
+    body: rows.map((r) => [r.code, r.name, r.kind, r.building, String(r.capacity), r.status, r.occupiedBy]),
+    theme: 'grid',
+    styles: { fontSize: 8, cellPadding: 4, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+    headStyles: { fillColor: [20, 43, 74], textColor: [255, 255, 255], fontStyle: 'bold' },
+  });
+  finalizePdfPageNumbers(doc);
+  doc.save(sanitizeExportFilename(title, 'pdf'));
+}
+
+export interface SubstitutionExportRow {
+  id: number;
+  effectiveDate: string;
+  type: string;
+  section: string;
+  subject: string;
+  originalFaculty: string;
+  coveringFaculty: string;
+  slot: string;
+  room: string;
+  status: string;
+  reason: string;
+}
+
+export interface DutyBalanceExportRow {
+  facultyName: string;
+  employeeCode: string;
+  departmentCode: string;
+  coverDutiesCount: number;
+  maxWeeklyHours: number;
+}
+
+export function exportSubstitutionsCsv(filenameBase: string, rows: SubstitutionExportRow[]) {
+  const headers = [
+    'Ref ID',
+    'Effective Date',
+    'Type',
+    'Section',
+    'Subject',
+    'Original Faculty',
+    'Covering Faculty',
+    'Day/Slot',
+    'Room',
+    'Status',
+    'Reason',
+  ];
+  const body = rows.map((r) => [
+    `ADJ-${r.id}`,
+    r.effectiveDate,
+    r.type,
+    r.section,
+    r.subject,
+    r.originalFaculty,
+    r.coveringFaculty,
+    r.slot,
+    r.room,
+    r.status,
+    r.reason,
+  ]);
+  triggerCsvDownload(sanitizeExportFilename(filenameBase, 'csv'), toCsvString(headers, body));
+}
+
+export function exportSubstitutionsPdf(
+  title: string,
+  subtitle: string,
+  rows: SubstitutionExportRow[],
+  dutyBalance: DutyBalanceExportRow[] = [],
+) {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  addPdfHeaderFooter(doc, title, subtitle);
+  autoTable(doc, {
+    startY: 78,
+    head: [['Ref', 'Date', 'Type', 'Section', 'Subject', 'Original Faculty', 'Covering Faculty', 'Slot', 'Room', 'Status']],
+    body: rows.map((r) => [
+      `ADJ-${r.id}`,
+      r.effectiveDate,
+      r.type,
+      r.section,
+      r.subject,
+      r.originalFaculty,
+      r.coveringFaculty,
+      r.slot,
+      r.room,
+      r.status,
+    ]),
+    theme: 'grid',
+    styles: { fontSize: 7.5, cellPadding: 4, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+    headStyles: { fillColor: [20, 43, 74], textColor: [255, 255, 255], fontStyle: 'bold' },
+  });
+
+  if (dutyBalance.length > 0) {
+    const nextY = ((doc as jsPDF & { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? 180) + 20;
+    autoTable(doc, {
+      startY: nextY,
+      head: [['Faculty Member', 'Code', 'Dept', 'Active Cover Duties', 'Max Weekly Hrs']],
+      body: dutyBalance.map((d) => [
+        d.facultyName,
+        d.employeeCode,
+        d.departmentCode,
+        String(d.coverDutiesCount),
+        String(d.maxWeeklyHours),
+      ]),
+      theme: 'grid',
+      styles: { fontSize: 8, cellPadding: 4, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+      headStyles: { fillColor: [22, 140, 136], textColor: [255, 255, 255], fontStyle: 'bold' },
+    });
+  }
+
+  finalizePdfPageNumbers(doc);
+  doc.save(sanitizeExportFilename(title, 'pdf'));
+}
+
+export interface DutySlipPdfInput {
+  refCode: string;
+  institutionName: string;
+  adjustmentType: string;
+  effectiveDate: string;
+  sectionName: string;
+  subjectLabel: string;
+  slotLabel: string;
+  roomLabel: string;
+  originalFacultyName: string;
+  replacementFacultyName: string;
+  reason: string;
+  approvedByName: string;
+  status: string;
+}
+
+export function exportDutySlipPdf(slip: DutySlipPdfInput) {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
+  doc.setDrawColor(20, 43, 74);
+  doc.setLineWidth(1.5);
+  doc.rect(36, 36, 523, 390);
+
+  doc.setFillColor(20, 43, 74);
+  doc.rect(36, 36, 523, 62, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.setTextColor(255, 255, 255);
+  doc.text('OFFICIAL SUBSTITUTION / COVERAGE DUTY SLIP', 56, 63);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.setTextColor(204, 251, 241);
+  doc.text(`${slip.institutionName} · Reference: ${slip.refCode}`, 56, 82);
+
+  autoTable(doc, {
+    startY: 118,
+    margin: { left: 56, right: 56 },
+    theme: 'grid',
+    styles: { fontSize: 9.5, cellPadding: 7, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+    columnStyles: { 0: { fontStyle: 'bold', fillColor: [245, 247, 250], cellWidth: 165 } },
+    body: [
+      ['Adjustment Type', slip.adjustmentType],
+      ['Effective Date', slip.effectiveDate],
+      ['Academic Section', slip.sectionName],
+      ['Course / Subject', slip.subjectLabel],
+      ['Day & Time Slot', slip.slotLabel],
+      ['Assigned Room / Lab', slip.roomLabel || 'Standard Assigned Room'],
+      ['Regular Faculty', slip.originalFacultyName],
+      ['Covering Faculty', slip.replacementFacultyName || 'Session Cancelled / Rescheduled'],
+      ['Reason / Authority Note', slip.reason],
+      ['Approval Status', `${slip.status} · Authorized by ${slip.approvedByName || 'Academic Office'}`],
+    ],
+  });
+
+  doc.setFontSize(9);
+  doc.setTextColor(71, 84, 103);
+  doc.text('___________________________', 56, 385);
+  doc.text('Covering Faculty Signature', 56, 400);
+  doc.text('___________________________', 370, 385);
+  doc.text('HOD / Coordinator Seal', 370, 400);
+
+  doc.save(sanitizeExportFilename(`duty_slip_${slip.refCode}`, 'pdf'));
+}
+
+export interface RolloverSlipData {
+  refCode: string;
+  institutionName?: string;
+  executedAt: string;
+  authorizedBy: string;
+  authorizedRole: string;
+  sourceTermLabel: string;
+  targetTermLabel: string;
+  advanceSemesterNumber: boolean;
+  carryOverDutyBalance: boolean;
+  createdSectionsCount: number;
+  createdVersionsCount: number;
+  clonedEntriesCount: number;
+  overloadedFacultyCount: number;
+  capacityWarningCount: number;
+  totalActiveCoverDuties: number;
+}
+
+export function exportImportTemplateCsv(entityType: ImportEntityType) {
+  const csv = buildTemplateCsv(entityType);
+  triggerCsvDownload(
+    sanitizeExportFilename(`smarttime_template_${entityType.toLowerCase()}`, 'csv'),
+    csv,
+  );
+}
+
+export function exportImportTemplateExcel(entityType: ImportEntityType) {
+  const schema = IMPORT_SCHEMAS[entityType];
+  const wb = XLSX.utils.book_new();
+  appendDatasetSheet(wb, {
+    sheetName: schema.label,
+    headers: schema.columns,
+    rows: schema.sampleRows.map((row) =>
+      schema.columns.map((c) => {
+        const val = row[c];
+        return typeof val === 'boolean' ? (val ? 'true' : 'false') : String(val ?? '');
+      }),
+    ),
+  });
+  XLSX.writeFile(
+    wb,
+    sanitizeExportFilename(`smarttime_template_${entityType.toLowerCase()}`, 'xlsx'),
+  );
+}
+
+export function exportImportValidationCsv(validation: ImportValidationResult) {
+  const dataset: ExportTableDataset = {
+    sheetName: 'Import Validation',
+    headers: ['Row', 'Action', 'Key', 'Errors', 'Summary Data'],
+    rows: validation.rows.map((r) => [
+      r.rowNumber,
+      r.action,
+      r.key,
+      r.errors.join(' | ') || 'OK',
+      Object.entries(r.normalized)
+        .filter(([, v]) => v !== null && v !== '')
+        .map(([k, v]) => `${k}=${v}`)
+        .join('; '),
+    ]),
+  };
+  triggerCsvDownload(
+    sanitizeExportFilename(`import_validation_${validation.entityType.toLowerCase()}`, 'csv'),
+    toCsvString(dataset.headers, dataset.rows),
+  );
+}
+
+export function exportImportValidationPdf(
+  title: string,
+  validation: ImportValidationResult,
+) {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  addPdfHeaderFooter(
+    doc,
+    title,
+    `Entity: ${validation.entityType} · Total: ${validation.summary.total} · Create: ${validation.summary.createCount} · Update: ${validation.summary.updateCount} · Errors: ${validation.summary.errorCount}`,
+  );
+  autoTable(doc, {
+    startY: 78,
+    head: [['Row #', 'Action', 'Record Key', 'Validation Status / Errors']],
+    body: validation.rows.map((r) => [
+      String(r.rowNumber),
+      r.action,
+      r.key,
+      r.errors.length > 0 ? r.errors.join('; ') : 'Valid — ready to commit',
+    ]),
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 5, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+    headStyles: { fillColor: [20, 43, 74], textColor: [255, 255, 255], fontStyle: 'bold' },
+  });
+  finalizePdfPageNumbers(doc);
+  doc.save(sanitizeExportFilename(`import_validation_${validation.entityType.toLowerCase()}`, 'pdf'));
+}
+
+export function exportRolloverPlanCsv(
+  label: string,
+  plan: RolloverPlanResult,
+) {
+  const dataset: ExportTableDataset = {
+    sheetName: 'Rollover Plan',
+    headers: [
+      'Department',
+      'Source Section',
+      'Source Sem',
+      'Target Section',
+      'Target Sem',
+      'Students',
+      'Action',
+      'Entries To Clone',
+      'Capacity Warnings',
+    ],
+    rows: plan.plannedSections.map((s) => [
+      s.departmentCode,
+      s.sourceSectionName,
+      s.sourceSemesterNumber,
+      s.targetSectionName,
+      s.targetSemesterNumber,
+      s.studentCount,
+      s.sectionAction,
+      s.entriesToClone,
+      s.capacityWarnings.join(' | ') || 'OK',
+    ]),
+  };
+  triggerCsvDownload(
+    sanitizeExportFilename(`rollover_plan_${label}`, 'csv'),
+    toCsvString(dataset.headers, dataset.rows),
+  );
+}
+
+export function exportRolloverPlanPdf(
+  title: string,
+  subtitle: string,
+  plan: RolloverPlanResult,
+) {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  addPdfHeaderFooter(doc, title, subtitle);
+  autoTable(doc, {
+    startY: 78,
+    head: [
+      ['Dept', 'Source Section', 'Target Section', 'Students', 'Action', 'Entries', 'Warnings'],
+    ],
+    body: plan.plannedSections.map((s) => [
+      s.departmentCode,
+      `${s.sourceSectionName} (S${s.sourceSemesterNumber})`,
+      `${s.targetSectionName} (S${s.targetSemesterNumber})`,
+      String(s.studentCount),
+      s.sectionAction === 'CREATE_NEW' ? 'Create New' : 'Match Existing',
+      String(s.entriesToClone),
+      s.capacityWarnings.join('; ') || 'None',
+    ]),
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 5, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+    headStyles: { fillColor: [20, 43, 74], textColor: [255, 255, 255], fontStyle: 'bold' },
+  });
+
+  if (plan.facultyWorkloadAudit.length > 0) {
+    const startY = ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? 240) + 22;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(20, 43, 74);
+    doc.text('Faculty Workload & Cover Duty Balance Audit', 40, startY);
+    autoTable(doc, {
+      startY: startY + 8,
+      head: [['Faculty', 'Dept', 'Projected Load', 'Max Ceiling', 'Cover Duties', 'Carry-Over Note']],
+      body: plan.facultyWorkloadAudit.map((f) => [
+        f.fullName,
+        f.departmentCode,
+        `${f.projectedWeeklyHours}h/wk${f.isOverloaded ? ' (OVER)' : ''}`,
+        `${f.maxWeeklyHours}h/wk`,
+        String(f.activeCoverDuties),
+        f.dutyNote,
+      ]),
+      theme: 'grid',
+      styles: { fontSize: 8, cellPadding: 4.5, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+      headStyles: { fillColor: [53, 92, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+    });
+  }
+
+  finalizePdfPageNumbers(doc);
+  doc.save(sanitizeExportFilename(`semester_rollover_report`, 'pdf'));
+}
+
+export function exportRolloverSlipPdf(slip: RolloverSlipData) {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
+  doc.setFillColor(20, 43, 74);
+  doc.rect(36, 36, 523, 66, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.setTextColor(255, 255, 255);
+  doc.text('OFFICIAL SEMESTER ROLLOVER AUTHORIZATION SLIP', 56, 63);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.setTextColor(204, 251, 241);
+  doc.text(
+    `${slip.institutionName ?? 'National Institute of Engineering & Technology'} · Ref: ${slip.refCode}`,
+    56,
+    82,
+  );
+
+  autoTable(doc, {
+    startY: 122,
+    margin: { left: 56, right: 56 },
+    theme: 'grid',
+    styles: { fontSize: 9.5, cellPadding: 7, textColor: [32, 42, 54], lineColor: [228, 231, 236] },
+    columnStyles: { 0: { fontStyle: 'bold', fillColor: [245, 247, 250], cellWidth: 185 } },
+    body: [
+      ['Source Academic Term', slip.sourceTermLabel],
+      ['Target Academic Term', slip.targetTermLabel],
+      ['Semester Progression', slip.advanceSemesterNumber ? 'Advanced (+1 Semester)' : 'Same Semester Parity'],
+      ['New Sections Created', String(slip.createdSectionsCount)],
+      ['Draft Timetables Created', String(slip.createdVersionsCount)],
+      ['Cloned Schedule Entries', String(slip.clonedEntriesCount)],
+      ['Workload Warnings Flagged', `${slip.overloadedFacultyCount} faculty overload · ${slip.capacityWarningCount} room capacity`],
+      ['Duty Balance Governance', slip.carryOverDutyBalance ? `Carried forward (${slip.totalActiveCoverDuties} cover duties)` : 'Reset for new academic term'],
+      ['Authorized By', `${slip.authorizedBy} (${slip.authorizedRole})`],
+      ['Execution Timestamp', new Date(slip.executedAt).toLocaleString()],
+    ],
+  });
+
+  doc.setFontSize(9);
+  doc.setTextColor(71, 84, 103);
+  doc.text('___________________________', 56, 405);
+  doc.text('Academic Dean / Coordinator', 56, 420);
+  doc.text('___________________________', 370, 405);
+  doc.text('Principal / Institutional Seal', 370, 420);
+
+  doc.save(sanitizeExportFilename(`rollover_slip_${slip.refCode}`, 'pdf'));
+}
+
+

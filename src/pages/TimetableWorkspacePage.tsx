@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   CopyPlus,
   History,
+  Layers,
   Redo2,
   Save,
   Send,
@@ -16,8 +17,10 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../services/api.ts';
 import { ConstraintSolverAssistant } from '../components/ConstraintSolverAssistant.tsx';
+import { BatchAndWhatIfModal } from '../components/BatchAndWhatIfModal.tsx';
 import {
   TimetableGrid,
+  type CrossSectionOccupancyContext,
   type GridEditorOptions,
   type GridEntryItem,
   type GridSlotDef,
@@ -52,12 +55,15 @@ interface VersionDetailResponse {
   entries: GridEntryItem[];
   validation: ValidationResult;
   versionHistory: Array<{ id: number; versionNumber: number; status: string; qualityScore: number; createdAt: string }>;
+  crossSectionOccupancy?: CrossSectionOccupancyContext;
 }
 
 interface ResourcesSubset {
-  sections: Array<{ id: number; name: string; departmentId: number }>;
+  departments: Array<{ id: number; code: string; name: string }>;
+  sections: Array<{ id: number; name: string; departmentId: number; studentCount?: number }>;
   subjects: Array<{ id: number; code: string; name: string; subjectType: string; departmentId: number }>;
-  faculty: Array<{ id: number; fullName: string; departmentId: number }>;
+  faculty: Array<{ id: number; fullName: string; departmentId: number; maxWeeklyHours?: number }>;
+  allFaculty?: Array<{ id: number; fullName: string; departmentId: number; maxWeeklyHours?: number }>;
   classrooms: Array<{ id: number; roomNumber: string; capacity: number }>;
   laboratories: Array<{ id: number; labCode: string; name: string; capacity: number }>;
   timeSlots: GridSlotDef[];
@@ -89,6 +95,9 @@ export function TimetableWorkspacePage() {
 
   // AI Constraint Solver Assistant modal
   const [solverOpen, setSolverOpen] = useState(false);
+
+  // Batch Solver & What-If Simulator modal
+  const [batchWhatIfOpen, setBatchWhatIfOpen] = useState(false);
 
   const loadWorkspaceList = useCallback(async () => {
     const [tRes, rRes] = await Promise.all([
@@ -352,6 +361,15 @@ export function TimetableWorkspacePage() {
 
           <button
             type="button"
+            onClick={() => setBatchWhatIfOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-[#D0D5DD] bg-white text-[#142B4A] rounded-md hover:bg-[#F5F7FA]"
+          >
+            <Layers className="w-3.5 h-3.5 text-[#355C7D]" />
+            <span>Batch Solve & What-If</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setAiOpen(true);
               setAlternatives([]);
@@ -472,6 +490,8 @@ export function TimetableWorkspacePage() {
             entries={draftEntries}
             conflicts={detail.validation.hardConflicts}
             editable={isEditable}
+            studentCount={detail.version.studentCount}
+            crossSectionOccupancy={detail.crossSectionOccupancy}
             editorOptions={editorOptions}
             onChangeEntries={handleEntriesChange}
           />
@@ -723,6 +743,27 @@ export function TimetableWorkspacePage() {
           draftEntries={draftEntries}
           onApplyResolved={(nextEntries, summaryText) => {
             handleEntriesChange(nextEntries);
+            setBanner({ type: 'ok', text: summaryText });
+          }}
+        />
+      )}
+
+      {/* Department Batch Solver & What-If Simulator Modal */}
+      {resources && (
+        <BatchAndWhatIfModal
+          open={batchWhatIfOpen}
+          onClose={() => setBatchWhatIfOpen(false)}
+          userRoleCode={session!.user.roleCode}
+          userDepartmentId={session!.user.departmentId}
+          resources={resources}
+          onBatchApplied={(firstVersionId, summaryText) => {
+            void loadWorkspaceList().then(() => {
+              if (firstVersionId) {
+                setSelectedId(firstVersionId);
+                setSearchParams({ versionId: String(firstVersionId) });
+                void loadDetail(firstVersionId);
+              }
+            });
             setBanner({ type: 'ok', text: summaryText });
           }}
         />

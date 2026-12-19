@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Plus,
+  Printer,
   Send,
   Sparkles,
   UserCheck,
@@ -20,6 +21,18 @@ import type {
   RankedSubstituteCandidate,
   RescheduleSlotOption,
 } from '../domain/substitutionEngine.ts';
+import { SubstitutionTimelineGantt } from '../components/SubstitutionTimelineGantt.tsx';
+import { DutySlipModal } from '../components/DutySlipModal.tsx';
+import {
+  FacultyLeavePanel,
+  type FacultyDutyBalanceRow,
+} from '../components/FacultyLeavePanel.tsx';
+import { ExportToolbar } from '../components/ExportToolbar.tsx';
+import {
+  exportSubstitutionsCsv,
+  exportSubstitutionsPdf,
+  type DutySlipPdfInput,
+} from '../services/exportService.ts';
 
 interface SchedulableEntry {
   id: number;
@@ -175,8 +188,12 @@ export function SubstitutionsPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Builder state
-  const [builderOpen, setBuilderOpen] = useState(true);
+  // Builder & view state
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [displayMode, setDisplayMode] = useState<'BOTH' | 'TIMELINE' | 'QUEUE' | 'LEAVE'>('BOTH');
+  const [activeDutySlip, setActiveDutySlip] = useState<DutySlipPdfInput | null>(null);
+  const [dutyBalanceRows, setDutyBalanceRows] = useState<FacultyDutyBalanceRow[]>([]);
+  const [facultyOptions, setFacultyOptions] = useState<Array<{ id: number; fullName: string }>>([]);
   const [selectedVersionId, setSelectedVersionId] = useState<number>(0);
   const [selectedEntryId, setSelectedEntryId] = useState<number>(0);
   const [effectiveDate, setEffectiveDate] = useState<string>(getDefaultEffectiveDate);
@@ -216,6 +233,9 @@ export function SubstitutionsPage() {
 
   useEffect(() => {
     void loadData();
+    apiFetch<{ faculty: Array<{ id: number; fullName: string }> }>('/api/resources')
+      .then((r) => setFacultyOptions(r.faculty))
+      .catch(() => {});
   }, [loadData]);
 
   const activeVersion = useMemo(
@@ -827,7 +847,122 @@ export function SubstitutionsPage() {
         </section>
       )}
 
+      {/* Display Mode Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 no-print">
+        <div
+          role="group"
+          aria-label="Substitution workspace view mode"
+          className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-[#E4E7EC] rounded-md"
+        >
+          {(
+            [
+              ['BOTH', 'Timeline & Queue'],
+              ['TIMELINE', 'Gantt Timeline Only'],
+              ['QUEUE', 'Approval Queue Only'],
+              ['LEAVE', 'Leave & Duty Balance'],
+            ] as const
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setDisplayMode(mode)}
+              className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${
+                displayMode === mode
+                  ? 'bg-[#142B4A] text-white'
+                  : 'text-[#475467] hover:text-[#142B4A]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-[#667085] font-mono tabular-nums">
+          {adjustments.length} recorded adjustments · {approvedCount} active in portals
+        </span>
+      </div>
+
+      {/* Export Toolbar */}
+      <div className="no-print">
+        <ExportToolbar
+          label="Export Substitutions & Duty Balance"
+          contextText={`${adjustments.length} adjustments · ${dutyBalanceRows.length} faculty tracked`}
+          onExportPdf={() =>
+            exportSubstitutionsPdf(
+              'Faculty Substitutions & Duty Balance Report',
+              `${session?.institution?.name ?? 'SmartTime AI'} · Active Adjustments & Fair Cover Ledger`,
+              adjustments.map((a) => ({
+                id: a.id,
+                effectiveDate: a.effectiveDate,
+                type: a.adjustmentType,
+                section: a.sectionName,
+                subject: `${a.subjectCode} ${a.subjectName}`,
+                originalFaculty: a.originalFacultyName,
+                coveringFaculty: a.replacementFacultyName ?? '—',
+                slot: `${a.targetDay ?? a.originalDay} S${a.targetSlot ?? a.originalSlot}`,
+                room: a.targetRoomLabel || '—',
+                status: a.status,
+                reason: a.reason,
+              })),
+              dutyBalanceRows.map((d) => ({
+                facultyName: d.fullName,
+                employeeCode: d.employeeCode,
+                departmentCode: d.departmentCode,
+                coverDutiesCount: d.coverDutiesCount,
+                maxWeeklyHours: d.maxWeeklyHours,
+              })),
+            )
+          }
+          onExportCsv={() =>
+            exportSubstitutionsCsv(
+              'smarttime_substitutions_ledger',
+              adjustments.map((a) => ({
+                id: a.id,
+                effectiveDate: a.effectiveDate,
+                type: a.adjustmentType,
+                section: a.sectionName,
+                subject: `${a.subjectCode} ${a.subjectName}`,
+                originalFaculty: a.originalFacultyName,
+                coveringFaculty: a.replacementFacultyName ?? '—',
+                slot: `${a.targetDay ?? a.originalDay} S${a.targetSlot ?? a.originalSlot}`,
+                room: a.targetRoomLabel || '—',
+                status: a.status,
+                reason: a.reason,
+              })),
+            )
+          }
+          onPrint={() => window.print()}
+        />
+      </div>
+
+      {/* Faculty Leave Self-Service & Duty Balance Panel */}
+      {displayMode === 'LEAVE' && (
+        <FacultyLeavePanel
+          mode="GOVERNANCE"
+          facultyOptions={facultyOptions}
+          onDutyBalanceLoaded={setDutyBalanceRows}
+          onLeaveDecision={() => {
+            void loadData();
+            void refreshSession();
+          }}
+          onOpenDutySlip={(slip) => setActiveDutySlip(slip)}
+        />
+      )}
+
+      {/* Interactive Chronological Gantt Timeline */}
+      {(displayMode === 'BOTH' || displayMode === 'TIMELINE') && (
+        <div className={activeDutySlip ? 'no-print' : ''}>
+          <SubstitutionTimelineGantt
+            adjustments={adjustments}
+            timeSlots={data?.timeSlots ?? []}
+            canApprove={canApprove}
+            decisionBusyId={decisionBusyId}
+            onDecision={handleDecision}
+          />
+        </div>
+      )}
+
       {/* Governance Queue & History */}
+      {(displayMode === 'BOTH' || displayMode === 'QUEUE') && (
       <section className="bg-white border border-[#E4E7EC] rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-[#E4E7EC] flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -938,31 +1073,60 @@ export function SubstitutionsPage() {
                       </div>
                     </div>
 
-                    {canApprove && adj.status === 'PENDING_APPROVAL' && (
-                      <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
+                      {adj.status === 'APPROVED' && (
                         <button
                           type="button"
-                          disabled={decisionBusyId === adj.id}
-                          onClick={() => void handleDecision(adj.id, 'APPROVE')}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-[#168C88] text-white hover:bg-[#127370] disabled:opacity-45"
+                          onClick={() =>
+                            setActiveDutySlip({
+                              refCode: `ADJ-${adj.id}`,
+                              institutionName: session?.institution?.name ?? 'SmartTime AI University',
+                              adjustmentType: adj.adjustmentType.replace(/_/g, ' '),
+                              effectiveDate: adj.effectiveDate,
+                              sectionName: `${adj.sectionName} (${adj.departmentCode})`,
+                              subjectLabel: `${adj.subjectCode} — ${adj.subjectName}`,
+                              slotLabel: `${adj.targetDay ?? adj.originalDay} · Slot ${adj.targetSlot ?? adj.originalSlot}`,
+                              roomLabel: adj.targetRoomLabel || 'Standard Scheduled Room',
+                              originalFacultyName: adj.originalFacultyName,
+                              replacementFacultyName: adj.replacementFacultyName || 'N/A',
+                              reason: adj.reason,
+                              approvedByName: adj.reviewedByName || 'Academic Office',
+                              status: adj.status,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-[#142B4A] text-[#142B4A] bg-white hover:bg-[#F5F7FA]"
                         >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Approve &amp; Notify</span>
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Duty Slip</span>
                         </button>
-                        <button
-                          type="button"
-                          disabled={decisionBusyId === adj.id}
-                          onClick={() => {
-                            setRejectingId(rejectingId === adj.id ? null : adj.id);
-                            setRejectRemarks('');
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-[#FECDCA] text-[#B42318] bg-[#FEF3F2] hover:bg-[#FEE4E2]"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>Reject</span>
-                        </button>
-                      </div>
-                    )}
+                      )}
+
+                      {canApprove && adj.status === 'PENDING_APPROVAL' && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={decisionBusyId === adj.id}
+                            onClick={() => void handleDecision(adj.id, 'APPROVE')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-[#168C88] text-white hover:bg-[#127370] disabled:opacity-45"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Approve &amp; Notify</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={decisionBusyId === adj.id}
+                            onClick={() => {
+                              setRejectingId(rejectingId === adj.id ? null : adj.id);
+                              setRejectRemarks('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-[#FECDCA] text-[#B42318] bg-[#FEF3F2] hover:bg-[#FEE4E2]"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>Reject</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   <div className="text-xs text-[#667085] flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -1008,6 +1172,9 @@ export function SubstitutionsPage() {
           </div>
         )}
       </section>
+      )}
+
+      <DutySlipModal slip={activeDutySlip} onClose={() => setActiveDutySlip(null)} />
     </div>
   );
 }

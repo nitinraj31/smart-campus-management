@@ -12,6 +12,9 @@ import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
 import { AuditAndSettingsPage } from './pages/AuditAndSettingsPage.tsx';
 import { ConflictMatrixPage } from './pages/ConflictMatrixPage.tsx';
 import { SubstitutionsPage } from './pages/SubstitutionsPage.tsx';
+import { RoomDoorPublicPage } from './pages/RoomDoorPublicPage.tsx';
+import { RoomFinderPage } from './pages/RoomFinderPage.tsx';
+import { ImportAndRolloverPage } from './pages/ImportAndRolloverPage.tsx';
 
 function AuthenticatedRoutes() {
   const { session, loading } = useAuth();
@@ -52,7 +55,9 @@ function AuthenticatedRoutes() {
         <Route path="/explorer" element={<MultiViewExplorerPage />} />
         <Route path="/conflicts" element={<ConflictMatrixPage />} />
         <Route path="/substitutions" element={<SubstitutionsPage />} />
+        <Route path="/room-finder" element={<RoomFinderPage />} />
         <Route path="/resources" element={<ResourcesPage />} />
+        <Route path="/rollover" element={<ImportAndRolloverPage />} />
         <Route path="/portal/faculty" element={<FacultyPortalPage />} />
         <Route path="/portal/student" element={<StudentPortalPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
@@ -67,7 +72,10 @@ export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
-        <AuthenticatedRoutes />
+        <Routes>
+          <Route path="/door/:kind/:id" element={<RoomDoorPublicPage />} />
+          <Route path="*" element={<AuthenticatedRoutes />} />
+        </Routes>
       </AuthProvider>
     </BrowserRouter>
   );

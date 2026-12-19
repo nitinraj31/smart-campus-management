@@ -3,6 +3,7 @@ import { BellRing, CalendarPlus, CheckCircle2, Globe, Lock } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../services/api.ts';
 import { TimetableGrid, type GridEntryItem, type GridSlotDef } from '../components/TimetableGrid.tsx';
+import { FacultyLeavePanel } from '../components/FacultyLeavePanel.tsx';
 import type { AdjustmentType } from '../domain/substitutionEngine.ts';
 
 interface PortalAdjustmentAlert {
@@ -261,6 +262,7 @@ export function FacultyPortalPage() {
   const [data, setData] = useState<FacultyPortalRes | null>(null);
   const [icsBusy, setIcsBusy] = useState(false);
   const [icsStatus, setIcsStatus] = useState<string | null>(null);
+  const [portalTab, setPortalTab] = useState<'SCHEDULE' | 'LEAVE'>('SCHEDULE');
 
   useEffect(() => {
     const q = facultyId ? `?facultyId=${facultyId}` : '';
@@ -364,17 +366,48 @@ export function FacultyPortalPage() {
         </div>
       )}
 
-      <LiveChangeAlertsPanel
-        alerts={alerts}
-        contextLabel="Substitutions & reschedules involving your schedule"
-      />
+      <div className="flex items-center gap-1 p-1 bg-white border border-[#E4E7EC] rounded-lg w-fit no-print">
+        <button
+          type="button"
+          onClick={() => setPortalTab('SCHEDULE')}
+          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+            portalTab === 'SCHEDULE' ? 'bg-[#142B4A] text-white' : 'text-[#667085] hover:text-[#142B4A]'
+          }`}
+        >
+          Published Teaching Schedule
+        </button>
+        <button
+          type="button"
+          onClick={() => setPortalTab('LEAVE')}
+          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+            portalTab === 'LEAVE' ? 'bg-[#168C88] text-white' : 'text-[#667085] hover:text-[#142B4A]'
+          }`}
+        >
+          Leave &amp; Coverage Requests
+        </button>
+      </div>
 
-      <TimetableGrid
-        title={`${data.facultyMember?.fullName ?? 'Faculty'} — Published Teaching Schedule`}
-        subtitle="Authorized sessions only"
-        slots={data.timeSlots}
-        entries={data.entries}
-      />
+      {portalTab === 'LEAVE' ? (
+        <FacultyLeavePanel
+          mode="SELF_SERVICE"
+          defaultFacultyId={data.facultyMember?.id}
+          facultyOptions={data.allFaculty}
+        />
+      ) : (
+        <>
+          <LiveChangeAlertsPanel
+            alerts={alerts}
+            contextLabel="Substitutions & reschedules involving your schedule"
+          />
+
+          <TimetableGrid
+            title={`${data.facultyMember?.fullName ?? 'Faculty'} — Published Teaching Schedule`}
+            subtitle="Authorized sessions only"
+            slots={data.timeSlots}
+            entries={data.entries}
+          />
+        </>
+      )}
     </div>
   );
 }

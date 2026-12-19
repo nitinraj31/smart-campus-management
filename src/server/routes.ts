@@ -11,11 +11,13 @@ import {
   departments,
   faculty,
   facultyAvailability,
+  facultyLeaveRequests,
   facultySubjects,
   institutions,
   laboratories,
   notifications,
   roles,
+  roomBookings,
   scheduleAdjustments,
   sections,
   semesters,
@@ -29,18 +31,41 @@ import {
   users,
 } from '../db/schema.ts';
 import { evaluateApprovalTransition, STAGE_LABELS } from '../domain/approvalStateMachine.ts';
+import {
+  validateImportRows,
+  type ExistingImportContext,
+  type ImportEntityType,
+} from '../domain/bulkImport.ts';
 import { computeConflictMatrix } from '../domain/conflictMatrix.ts';
+import { buildBalancedLeaveCoveragePlan } from '../domain/facultyLeave.ts';
 import { buildIcsCalendar } from '../domain/icsCalendar.ts';
+import {
+  evaluateLiveRoomAvailability,
+  isoDateToWeekday,
+  type BookingStatus,
+  type RoomDirectoryItem,
+  type RoomKind,
+} from '../domain/roomFinder.ts';
 import {
   buildRoomUtilizationHeatmap,
   selectLatestActiveVersionIds,
 } from '../domain/roomUtilizationHeatmap.ts';
+import {
+  buildRolloverPlan,
+  type RolloverSourceSection,
+} from '../domain/semesterRollover.ts';
 import { solveAndRepairTimetable } from '../domain/solverAssistant.ts';
 import {
   findRescheduleSlots,
   rankSubstituteCandidates,
   type AdjustmentType,
 } from '../domain/substitutionEngine.ts';
+import {
+  simulateWhatIfImpact,
+  type SimSessionItem,
+  type WhatIfScenarioType,
+} from '../domain/whatIfSimulator.ts';
+import { generateTimetableAlternatives, validateTimetable } from '../domain/schedulerEngine.ts';
 import type {
   ApprovalAction,
   DayOfWeek,
@@ -954,6 +979,7 @@ apiRouter.get('/timetables/:id', requireAuth, async (req: AuthRequest, res: Resp
       records,
       siblings,
       validation,
+      schedulerCtx,
     ] = await Promise.all([
       db.select().from(timetableEntries).where(eq(timetableEntries.timetableVersionId, versionId)),
       db.select().from(departments),
@@ -977,6 +1003,7 @@ apiRouter.get('/timetables/:id', requireAuth, async (req: AuthRequest, res: Resp
         .where(eq(timetableVersions.sectionId, version.sectionId))
         .orderBy(desc(timetableVersions.versionNumber)),
       validateEntriesForVersion(versionId),
+      buildSchedulerContextForSection(version.sectionId, versionId),
     ]);
 
     const deptMap = new Map(allDepts.map((d) => [d.id, d]));
@@ -1086,6 +1113,39 @@ apiRouter.get('/timetables/:id', requireAuth, async (req: AuthRequest, res: Resp
       })),
       stageAuthorities,
       versionHistory: siblings,
+      crossSectionOccupancy: {
+        externalBusyFaculty: schedulerCtx.facultyAssignments.flatMap((fa) =>
+          fa.externalBusySlots.map((b) => ({
+            resourceId: fa.facultyId,
+            dayOfWeek: b.dayOfWeek,
+            slotNumber: b.slotNumber,
+            source: b.source,
+          })),
+        ),
+        externalBusyRooms: schedulerCtx.classrooms.flatMap((r) =>
+          r.externalBusySlots.map((b) => ({
+            resourceId: r.id,
+            dayOfWeek: b.dayOfWeek,
+            slotNumber: b.slotNumber,
+            source: b.source,
+          })),
+        ),
+        externalBusyLabs: schedulerCtx.laboratories.flatMap((l) =>
+          l.externalBusySlots.map((b) => ({
+            resourceId: l.id,
+            dayOfWeek: b.dayOfWeek,
+            slotNumber: b.slotNumber,
+            source: b.source,
+          })),
+        ),
+        facultyUnavailableSlots: schedulerCtx.facultyAssignments.flatMap((fa) =>
+          fa.unavailableSlots.map((u) => ({
+            facultyId: fa.facultyId,
+            dayOfWeek: u.dayOfWeek,
+            slotNumber: u.slotNumber,
+          })),
+        ),
+      },
     });
   } catch (err) {
     console.error('Failed to fetch timetable detail:', err);
@@ -3284,3 +3344,2138 @@ async function dispatchAdjustmentNotifications(adjustmentId: number) {
     });
   }
 }
+
+// Department-Wide Batch Solver (Generate + Optional Draft Persist across all department sections)
+apiRouter.post(
+  '/timetables/batch-generate',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const requestedDeptId = req.body?.departmentId ? Number(req.body.departmentId) : u.departmentId;
+      const applyImmediately = Boolean(req.body?.applyImmediately);
+      const requestedSectionIds: number[] | null = Array.isArray(req.body?.sectionIds)
+        ? req.body.sectionIds.map((x: unknown) => Number(x)).filter(Boolean)
+        : null;
+
+      if (u.roleCode === 'DEPT_COORDINATOR' && requestedDeptId && requestedDeptId !== u.departmentId) {
+        res.status(403).json({ error: 'Department Coordinators can only batch-solve their assigned department.' });
+        return;
+      }
+
+      const [allSecs, allDepts, allVersions] = await Promise.all([
+        db.select().from(sections),
+        db.select().from(departments),
+        db.select().from(timetableVersions),
+      ]);
+
+      const targetDeptId = requestedDeptId || allDepts[0]?.id;
+      const dept = allDepts.find((d) => d.id === targetDeptId);
+      let targetSections = allSecs.filter((s) => s.departmentId === targetDeptId);
+      if (requestedSectionIds && requestedSectionIds.length > 0) {
+        targetSections = targetSections.filter((s) => requestedSectionIds.includes(s.id));
+      }
+
+      if (targetSections.length === 0) {
+        res.status(404).json({ error: 'No target sections found for batch generation.' });
+        return;
+      }
+
+      const latestPerSection = new Map<number, (typeof allVersions)[number]>();
+      for (const v of [...allVersions].sort((a, b) => b.versionNumber - a.versionNumber)) {
+        if (v.status === 'REJECTED' || v.status === 'SUPERSEDED') continue;
+        if (!latestPerSection.has(v.sectionId)) latestPerSection.set(v.sectionId, v);
+      }
+
+      // Track extra occupied slots produced earlier in the batch so consecutive sections avoid clashes
+      const batchFacultyBusy: Array<{ facultyId: number; dayOfWeek: DayOfWeek; slotNumber: number; source: string }> = [];
+      const batchRoomBusy: Array<{ roomId: number; dayOfWeek: DayOfWeek; slotNumber: number; source: string }> = [];
+      const batchLabBusy: Array<{ labId: number; dayOfWeek: DayOfWeek; slotNumber: number; source: string }> = [];
+      const batchSectionIds = new Set(targetSections.map((s) => s.id));
+
+      const results: Array<{
+        sectionId: number;
+        sectionName: string;
+        studentCount: number;
+        currentVersionId: number | null;
+        currentStatus: string;
+        currentScore: number;
+        currentConflicts: number;
+        generatedScore: number;
+        hardConflictsCount: number;
+        unscheduledCount: number;
+        strategyName: string;
+        appliedVersionId: number | null;
+        appliedAction: string;
+      }> = [];
+
+      for (const sec of targetSections) {
+        const current = latestPerSection.get(sec.id) ?? null;
+        const ctx = await buildSchedulerContextForSection(sec.id, current?.id);
+
+        // Strip previous allocations of OTHER sections that are ALSO part of this fresh batch
+        // and replace with newly solved batch allocations so the batch is solved cohesively
+        const batchSecNames = new Set(targetSections.map((s) => s.name));
+        for (const fa of ctx.facultyAssignments) {
+          fa.externalBusySlots = [
+            ...fa.externalBusySlots.filter((b) => !batchSecNames.has(b.source)),
+            ...batchFacultyBusy.filter((b) => b.facultyId === fa.facultyId),
+          ];
+        }
+        for (const rm of ctx.classrooms) {
+          rm.externalBusySlots = [
+            ...rm.externalBusySlots.filter((b) => !batchSecNames.has(b.source)),
+            ...batchRoomBusy.filter((b) => b.roomId === rm.id),
+          ];
+        }
+        for (const lb of ctx.laboratories) {
+          lb.externalBusySlots = [
+            ...lb.externalBusySlots.filter((b) => !batchSecNames.has(b.source)),
+            ...batchLabBusy.filter((b) => b.labId === lb.id),
+          ];
+        }
+
+        const alternatives = generateTimetableAlternatives(ctx);
+        const best = alternatives[0];
+        const validation = validateTimetable(best.entries, ctx);
+
+        for (const e of best.entries) {
+          for (let d = 0; d < Math.max(1, e.durationSlots || 1); d++) {
+            const slotNum = e.slotNumber + d;
+            if (e.facultyId) {
+              batchFacultyBusy.push({ facultyId: e.facultyId, dayOfWeek: e.dayOfWeek, slotNumber: slotNum, source: sec.name });
+            }
+            if (e.classroomId) {
+              batchRoomBusy.push({ roomId: e.classroomId, dayOfWeek: e.dayOfWeek, slotNumber: slotNum, source: sec.name });
+            }
+            if (e.laboratoryId) {
+              batchLabBusy.push({ labId: e.laboratoryId, dayOfWeek: e.dayOfWeek, slotNumber: slotNum, source: sec.name });
+            }
+          }
+        }
+
+        let appliedVersionId: number | null = null;
+        let appliedAction = 'PREVIEW_ONLY';
+
+        if (applyImmediately) {
+          const canOverwrite =
+            current && ['DRAFT', 'RETURNED_FOR_CORRECTION', 'REJECTED'].includes(current.status);
+
+          appliedVersionId = await db.transaction(async (tx) => {
+            let verId: number;
+            if (canOverwrite && current) {
+              verId = current.id;
+              await tx
+                .update(timetableVersions)
+                .set({
+                  qualityScore: validation.qualityScore,
+                  conflictCount: validation.hardConflicts.length,
+                  hardConstraintsPassed: validation.valid,
+                  softScoreBreakdown: validation.breakdown as unknown as Record<string, number>,
+                  updatedAt: new Date(),
+                })
+                .where(eq(timetableVersions.id, verId));
+              await tx.delete(timetableEntries).where(eq(timetableEntries.timetableVersionId, verId));
+              appliedAction = `UPDATED_DRAFT_V${current.versionNumber}`;
+            } else {
+              const allSiblings = await tx
+                .select()
+                .from(timetableVersions)
+                .where(eq(timetableVersions.sectionId, sec.id));
+              const nextNum = allSiblings.reduce((m, x) => Math.max(m, x.versionNumber), 0) + 1;
+              const [sem] = await tx.select().from(semesters).where(eq(semesters.id, sec.semesterId)).limit(1);
+              const [created] = await tx
+                .insert(timetableVersions)
+                .values({
+                  academicYearId: sem.academicYearId,
+                  departmentId: sec.departmentId,
+                  sectionId: sec.id,
+                  versionNumber: nextNum,
+                  title: `${sec.name} · Odd Sem 2026-27 · v${nextNum}`,
+                  status: 'DRAFT',
+                  qualityScore: validation.qualityScore,
+                  conflictCount: validation.hardConflicts.length,
+                  hardConstraintsPassed: validation.valid,
+                  softScoreBreakdown: validation.breakdown as unknown as Record<string, number>,
+                  parentVersionId: current?.id ?? null,
+                  createdById: u.id,
+                })
+                .returning();
+              verId = created.id;
+              appliedAction = `CREATED_DRAFT_V${nextNum}`;
+            }
+
+            if (best.entries.length > 0) {
+              await tx.insert(timetableEntries).values(
+                best.entries.map((e: ScheduleEntryCandidate) => ({
+                  timetableVersionId: verId,
+                  dayOfWeek: e.dayOfWeek,
+                  slotNumber: Number(e.slotNumber),
+                  durationSlots: Number(e.durationSlots || 1),
+                  subjectId: e.subjectId ? Number(e.subjectId) : null,
+                  facultyId: e.facultyId ? Number(e.facultyId) : null,
+                  classroomId: e.classroomId ? Number(e.classroomId) : null,
+                  laboratoryId: e.laboratoryId ? Number(e.laboratoryId) : null,
+                  entryType: e.entryType,
+                  isLocked: Boolean(e.isLocked),
+                  notes: String(e.notes || ''),
+                })),
+              );
+            }
+            return verId;
+          });
+        }
+
+        results.push({
+          sectionId: sec.id,
+          sectionName: sec.name,
+          studentCount: sec.studentCount,
+          currentVersionId: current?.id ?? null,
+          currentStatus: current?.status ?? 'NONE',
+          currentScore: current?.qualityScore ?? 0,
+          currentConflicts: current?.conflictCount ?? 0,
+          generatedScore: validation.qualityScore,
+          hardConflictsCount: validation.hardConflicts.length,
+          unscheduledCount: best.unscheduled.length,
+          strategyName: best.strategyName,
+          appliedVersionId,
+          appliedAction,
+        });
+      }
+
+      void batchSectionIds;
+
+      await recordAudit(req, 'DEPARTMENT_BATCH_SOLVER_RUN', 'department', Number(targetDeptId), {
+        departmentCode: dept?.code ?? '',
+        sectionsCount: results.length,
+        applied: applyImmediately,
+      });
+
+      res.json({
+        departmentCode: dept?.code ?? 'INST',
+        departmentName: dept?.name ?? 'Department',
+        sectionsProcessed: results.length,
+        applied: applyImmediately,
+        results,
+      });
+    } catch (err) {
+      console.error('Department batch generation failed:', err);
+      res.status(500).json({ error: 'Unable to execute department-wide batch generation.' });
+    }
+  },
+);
+
+// Institutional What-If Impact Simulation
+apiRouter.post(
+  '/timetables/what-if',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const {
+        scenarioType,
+        offlineClassroomId,
+        offlineLaboratoryId,
+        targetFacultyId,
+        newMaxWeeklyHours,
+        targetSectionId,
+        newStudentCount,
+      } = req.body ?? {};
+
+      const validTypes: WhatIfScenarioType[] = [
+        'ROOM_OFFLINE',
+        'FACULTY_CAP_REDUCTION',
+        'SECTION_GROWTH',
+      ];
+      if (!validTypes.includes(scenarioType)) {
+        res.status(400).json({ error: 'Invalid What-If scenario type.' });
+        return;
+      }
+
+      const [
+        allVersions,
+        allEntries,
+        allDepts,
+        allSecs,
+        allSubj,
+        allFac,
+        allRooms,
+        allLabs,
+      ] = await Promise.all([
+        db.select().from(timetableVersions),
+        db.select().from(timetableEntries),
+        db.select().from(departments),
+        db.select().from(sections),
+        db.select().from(subjects),
+        db.select().from(faculty),
+        db.select().from(classrooms),
+        db.select().from(laboratories),
+      ]);
+
+      const activeIds = selectLatestActiveVersionIds(
+        allVersions.map((v) => ({
+          id: v.id,
+          sectionId: v.sectionId,
+          versionNumber: v.versionNumber,
+          status: v.status as TimetableStatus,
+        })),
+      );
+
+      const verMap = new Map(allVersions.map((v) => [v.id, v]));
+      const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+      const secMap = new Map(allSecs.map((s) => [s.id, s]));
+      const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+      const facMap = new Map(allFac.map((f) => [f.id, f]));
+      const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+      const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+      const sessions: SimSessionItem[] = allEntries
+        .filter((e) => activeIds.has(e.timetableVersionId) && e.entryType !== 'FIXED_EVENT')
+        .map((e) => {
+          const ver = verMap.get(e.timetableVersionId)!;
+          const sec = secMap.get(ver.sectionId);
+          const dept = deptMap.get(ver.departmentId);
+          return {
+            versionId: ver.id,
+            sectionId: ver.sectionId,
+            sectionName: sec?.name ?? '',
+            departmentCode: dept?.code ?? '',
+            studentCount: sec?.studentCount ?? 60,
+            dayOfWeek: e.dayOfWeek as DayOfWeek,
+            slotNumber: e.slotNumber,
+            durationSlots: e.durationSlots || 1,
+            subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : '',
+            subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : '',
+            entryType: e.entryType,
+            facultyId: e.facultyId,
+            facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+            classroomId: e.classroomId,
+            classroomCode: e.classroomId ? roomMap.get(e.classroomId)?.roomNumber ?? '' : '',
+            laboratoryId: e.laboratoryId,
+            laboratoryCode: e.laboratoryId ? labMap.get(e.laboratoryId)?.labCode ?? '' : '',
+          };
+        });
+
+      const result = simulateWhatIfImpact({
+        scenarioType,
+        sessions,
+        classrooms: allRooms.map((r) => ({
+          id: r.id,
+          code: r.roomNumber,
+          name: `${r.building} · ${r.roomNumber}`,
+          capacity: r.capacity,
+          isLab: false,
+        })),
+        laboratories: allLabs.map((l) => ({
+          id: l.id,
+          code: l.labCode,
+          name: l.name,
+          capacity: l.capacity,
+          isLab: true,
+        })),
+        facultyList: allFac.map((f) => ({
+          id: f.id,
+          fullName: f.fullName,
+          maxWeeklyHours: f.maxWeeklyHours,
+          departmentId: f.departmentId,
+        })),
+        offlineClassroomId: offlineClassroomId ? Number(offlineClassroomId) : undefined,
+        offlineLaboratoryId: offlineLaboratoryId ? Number(offlineLaboratoryId) : undefined,
+        targetFacultyId: targetFacultyId ? Number(targetFacultyId) : undefined,
+        newMaxWeeklyHours: newMaxWeeklyHours !== undefined ? Number(newMaxWeeklyHours) : undefined,
+        targetSectionId: targetSectionId ? Number(targetSectionId) : undefined,
+        newStudentCount: newStudentCount !== undefined ? Number(newStudentCount) : undefined,
+      });
+
+      res.json(result);
+    } catch (err) {
+      console.error('What-if simulation failed:', err);
+      res.status(500).json({ error: 'Unable to run what-if impact simulation.' });
+    }
+  },
+);
+
+// Public QR Room Door Schedule Feed (Classroom or Laboratory)
+apiRouter.get('/public/room-door/:kind/:id', async (req: Request, res: Response) => {
+  try {
+    const kind = String(req.params.kind || '').toUpperCase();
+    const resourceId = Number(req.params.id);
+    if (!['CLASSROOM', 'LABORATORY'].includes(kind) || !resourceId) {
+      res.status(400).json({ error: 'Invalid room resource specifier.' });
+      return;
+    }
+
+    const [
+      [inst],
+      [activeYear],
+      allDepts,
+      allSecs,
+      allSubj,
+      allFac,
+      allRooms,
+      allLabs,
+      allSlots,
+      allVersions,
+      approvedAdjs,
+    ] = await Promise.all([
+      db.select().from(institutions).limit(1),
+      db.select().from(academicYears).where(eq(academicYears.isActive, true)).limit(1),
+      db.select().from(departments),
+      db.select().from(sections),
+      db.select().from(subjects),
+      db.select().from(faculty),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(timeSlots),
+      db.select().from(timetableVersions),
+      db
+        .select()
+        .from(scheduleAdjustments)
+        .where(eq(scheduleAdjustments.status, 'APPROVED'))
+        .orderBy(desc(scheduleAdjustments.effectiveDate)),
+    ]);
+
+    const room = kind === 'CLASSROOM' ? allRooms.find((r) => r.id === resourceId) : undefined;
+    const lab = kind === 'LABORATORY' ? allLabs.find((l) => l.id === resourceId) : undefined;
+    if (!room && !lab) {
+      res.status(404).json({ error: 'Classroom or laboratory not found.' });
+      return;
+    }
+
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+
+    const activeIds = selectLatestActiveVersionIds(
+      allVersions.map((v) => ({
+        id: v.id,
+        sectionId: v.sectionId,
+        versionNumber: v.versionNumber,
+        status: v.status as TimetableStatus,
+      })),
+    );
+    const activeVerList = allVersions.filter((v) => activeIds.has(v.id));
+    const verMap = new Map(activeVerList.map((v) => [v.id, v]));
+    const verIds = activeVerList.map((v) => v.id);
+
+    const entries =
+      verIds.length > 0
+        ? await db
+            .select()
+            .from(timetableEntries)
+            .where(
+              and(
+                inArray(timetableEntries.timetableVersionId, verIds),
+                kind === 'CLASSROOM'
+                  ? eq(timetableEntries.classroomId, resourceId)
+                  : eq(timetableEntries.laboratoryId, resourceId),
+              ),
+            )
+        : [];
+
+    const roomAdjs = approvedAdjs
+      .filter((a) =>
+        kind === 'CLASSROOM'
+          ? a.targetClassroomId === resourceId
+          : a.targetLaboratoryId === resourceId,
+      )
+      .slice(0, 6);
+
+    const deptId = room ? room.departmentId : lab!.departmentId;
+    const ownerDept = deptId ? deptMap.get(deptId) : undefined;
+
+    res.json({
+      institution: {
+        name: inst?.name ?? 'SmartTime AI University',
+        code: inst?.code ?? 'NIET',
+        academicYear: activeYear?.name ?? '2026-27',
+        term: activeYear?.term ?? 'Odd Semester',
+      },
+      resource: {
+        id: resourceId,
+        kind,
+        code: room ? room.roomNumber : lab!.labCode,
+        title: room ? `Classroom ${room.roomNumber}` : lab!.name,
+        building: room ? room.building : lab!.building,
+        floor: room ? room.floor : 1,
+        capacity: room ? room.capacity : lab!.capacity,
+        subType: room ? room.roomType : lab!.labType,
+        departmentName: ownerDept ? `${ownerDept.code} — ${ownerDept.name}` : 'Shared Institutional Pool',
+        isShared: room ? room.isShared : lab!.isShared,
+      },
+      timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+      entries: entries.map((e) => {
+        const ver = verMap.get(e.timetableVersionId);
+        return {
+          ...e,
+          sectionName: ver ? secMap.get(ver.sectionId)?.name ?? '' : '',
+          versionStatus: ver?.status ?? 'DRAFT',
+          subjectCode: e.subjectId ? subjMap.get(e.subjectId)?.code ?? '' : 'EVENT',
+          subjectName: e.subjectId ? subjMap.get(e.subjectId)?.name ?? '' : e.notes || 'Fixed Event',
+          facultyName: e.facultyId ? facMap.get(e.facultyId)?.fullName ?? '' : '',
+          classroomCode: room ? room.roomNumber : '',
+          laboratoryCode: lab ? lab.labCode : '',
+        };
+      }),
+      activeAdjustments: roomAdjs.map((a) => ({
+        id: a.id,
+        adjustmentType: a.adjustmentType,
+        effectiveDate: a.effectiveDate,
+        originalDay: a.originalDay,
+        originalSlot: a.originalSlot,
+        targetDay: a.targetDay,
+        targetSlot: a.targetSlot,
+        sectionName: secMap.get(a.sectionId)?.name ?? '',
+        subjectCode: a.subjectId ? subjMap.get(a.subjectId)?.code ?? '' : '',
+        originalFacultyName: a.originalFacultyId ? facMap.get(a.originalFacultyId)?.fullName ?? '' : '',
+        replacementFacultyName: a.replacementFacultyId ? facMap.get(a.replacementFacultyId)?.fullName ?? null : null,
+        reason: a.reason,
+      })),
+    });
+  } catch (err) {
+    console.error('Room door feed failed:', err);
+    res.status(500).json({ error: 'Unable to load room door schedule.' });
+  }
+});
+
+// ============================================================
+// LIVE FREE-ROOM FINDER & AD-HOC ROOM BOOKINGS
+// ============================================================
+
+apiRouter.get('/room-finder', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const today = new Date();
+    const defaultDate = new Date(today.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const dateStr = String(req.query.date || defaultDate).slice(0, 10);
+    const derivedDay = isoDateToWeekday(dateStr);
+    const dayParam = String(req.query.day || derivedDay || 'MON').toUpperCase();
+    const dayOfWeek = (['MON', 'TUE', 'WED', 'THU', 'FRI'].includes(dayParam)
+      ? dayParam
+      : 'MON') as DayOfWeek;
+    const slotNumber = Math.max(1, Number(req.query.slotNumber || 2));
+    const durationSlots = Math.max(1, Math.min(3, Number(req.query.durationSlots || 1)));
+    const kindFilter = String(req.query.kind || 'ALL').toUpperCase() as 'ALL' | RoomKind;
+    const buildingFilter = String(req.query.building || 'ALL');
+    const minCapacity = Math.max(0, Number(req.query.minCapacity || 0));
+    const freeOnly = String(req.query.freeOnly || 'false') === 'true';
+    const searchQuery = String(req.query.q || '');
+
+    const [
+      allDepts,
+      allSecs,
+      allRooms,
+      allLabs,
+      allSlots,
+      allVersions,
+      allEntries,
+      approvedAdjs,
+      allBookings,
+      allUsers,
+    ] = await Promise.all([
+      db.select().from(departments),
+      db.select().from(sections),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(timeSlots),
+      db.select().from(timetableVersions),
+      db.select().from(timetableEntries),
+      db.select().from(scheduleAdjustments).where(eq(scheduleAdjustments.status, 'APPROVED')),
+      db.select().from(roomBookings).orderBy(desc(roomBookings.createdAt)),
+      db.select().from(users),
+    ]);
+
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const secMap = new Map(allSecs.map((s) => [s.id, s]));
+    const userMap = new Map(allUsers.map((u) => [u.id, u]));
+    const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+    const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+    const activeVersionIds = selectLatestActiveVersionIds(
+      allVersions.map((v) => ({
+        id: v.id,
+        sectionId: v.sectionId,
+        versionNumber: v.versionNumber,
+        status: v.status as TimetableStatus,
+      })),
+    );
+    const verMap = new Map(allVersions.map((v) => [v.id, v]));
+
+    const activeEntries = allEntries
+      .filter((e) => activeVersionIds.has(e.timetableVersionId))
+      .map((e) => {
+        const ver = verMap.get(e.timetableVersionId)!;
+        return {
+          timetableVersionId: e.timetableVersionId,
+          sectionId: ver.sectionId,
+          sectionName: secMap.get(ver.sectionId)?.name ?? '',
+          dayOfWeek: e.dayOfWeek as DayOfWeek,
+          slotNumber: e.slotNumber,
+          durationSlots: e.durationSlots || 1,
+          facultyId: e.facultyId,
+          classroomId: e.classroomId,
+          laboratoryId: e.laboratoryId,
+        };
+      });
+
+    const directory: RoomDirectoryItem[] = [
+      ...allRooms.map((r) => ({
+        id: r.id,
+        kind: 'CLASSROOM' as const,
+        code: r.roomNumber,
+        name: `Classroom ${r.roomNumber}`,
+        building: r.building,
+        floor: r.floor,
+        capacity: r.capacity,
+        subType: r.roomType,
+        departmentId: r.departmentId,
+        departmentCode: r.departmentId ? deptMap.get(r.departmentId)?.code ?? 'INST' : 'SHARED',
+        isShared: r.isShared,
+      })),
+      ...allLabs.map((l) => ({
+        id: l.id,
+        kind: 'LABORATORY' as const,
+        code: l.labCode,
+        name: l.name,
+        building: l.building,
+        floor: 1,
+        capacity: l.capacity,
+        subType: l.labType,
+        departmentId: l.departmentId,
+        departmentCode: l.departmentId ? deptMap.get(l.departmentId)?.code ?? 'INST' : 'SHARED',
+        isShared: l.isShared,
+      })),
+    ];
+
+    const availability = evaluateLiveRoomAvailability({
+      rooms: directory,
+      activeEntries,
+      approvedAdjustmentsOnDate: approvedAdjs
+        .filter((a) => a.effectiveDate === dateStr)
+        .map((a) => ({
+          id: a.id,
+          effectiveDate: a.effectiveDate,
+          adjustmentType: a.adjustmentType as AdjustmentType,
+          sectionId: a.sectionId,
+          originalDay: a.originalDay as DayOfWeek,
+          originalSlot: a.originalSlot,
+          targetDay: a.targetDay as DayOfWeek | null,
+          targetSlot: a.targetSlot,
+          durationSlots: a.durationSlots || 1,
+          originalFacultyId: a.originalFacultyId,
+          replacementFacultyId: a.replacementFacultyId,
+          targetClassroomId: a.targetClassroomId,
+          targetLaboratoryId: a.targetLaboratoryId,
+        })),
+      bookingsOnDate: allBookings
+        .filter((b) => b.bookingDate === dateStr)
+        .map((b) => ({
+          id: b.id,
+          resourceKind: b.resourceKind as RoomKind,
+          classroomId: b.classroomId,
+          laboratoryId: b.laboratoryId,
+          bookingDate: b.bookingDate,
+          dayOfWeek: b.dayOfWeek as DayOfWeek,
+          slotNumber: b.slotNumber,
+          durationSlots: b.durationSlots,
+          purposeTitle: b.purposeTitle,
+          status: b.status as BookingStatus,
+          requestedByName: userMap.get(b.requestedById)?.fullName ?? 'Staff',
+        })),
+      date: dateStr,
+      dayOfWeek,
+      slotNumber,
+      durationSlots,
+      kindFilter,
+      buildingFilter,
+      minCapacity,
+      freeOnly,
+      searchQuery,
+    });
+
+    const buildings = Array.from(new Set(directory.map((r) => r.building))).sort();
+    const enrichedBookings = allBookings.slice(0, 50).map((b) => {
+      const room = b.classroomId ? roomMap.get(b.classroomId) : undefined;
+      const lab = b.laboratoryId ? labMap.get(b.laboratoryId) : undefined;
+      return {
+        ...b,
+        resourceCode: room ? room.roomNumber : lab?.labCode ?? '',
+        resourceName: room ? `${room.building} · ${room.roomNumber}` : lab?.name ?? '',
+        capacity: room ? room.capacity : lab?.capacity ?? 0,
+        requestedByName: userMap.get(b.requestedById)?.fullName ?? 'Staff',
+        reviewedByName: b.reviewedById ? userMap.get(b.reviewedById)?.fullName ?? null : null,
+      };
+    });
+
+    res.json({
+      query: { date: dateStr, dayOfWeek, slotNumber, durationSlots, isWeekend: derivedDay === null },
+      buildings,
+      timeSlots: allSlots.sort((a, b) => a.slotNumber - b.slotNumber),
+      summary: {
+        totalMatching: availability.length,
+        freeCount: availability.filter((r) => r.isAvailable).length,
+        occupiedCount: availability.filter((r) => !r.isAvailable).length,
+        pendingBookingsCount: allBookings.filter((b) => b.status === 'PENDING_APPROVAL').length,
+      },
+      rooms: availability,
+      bookings: enrichedBookings,
+    });
+  } catch (err) {
+    console.error('Room finder lookup failed:', err);
+    res.status(500).json({ error: 'Unable to evaluate live room availability.' });
+  }
+});
+
+apiRouter.post(
+  '/room-bookings',
+  requireAuth,
+  requireRoles('FACULTY', 'DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const {
+        resourceKind,
+        resourceId,
+        bookingDate,
+        dayOfWeek,
+        slotNumber,
+        durationSlots,
+        purposeTitle,
+        bookingType,
+        expectedAttendees,
+        notes,
+        approveImmediately,
+      } = req.body ?? {};
+
+      const kind = String(resourceKind || '').toUpperCase() as RoomKind;
+      const resId = Number(resourceId);
+      const slotNum = Number(slotNumber);
+      const dur = Math.max(1, Math.min(3, Number(durationSlots || 1)));
+      const dateStr = String(bookingDate || '').slice(0, 10);
+      const day = String(dayOfWeek || isoDateToWeekday(dateStr) || 'MON').toUpperCase() as DayOfWeek;
+
+      if (!['CLASSROOM', 'LABORATORY'].includes(kind) || !resId || !dateStr || !slotNum || !String(purposeTitle || '').trim()) {
+        res.status(400).json({ error: 'Room, booking date, slot, and purpose title are required.' });
+        return;
+      }
+
+      const [allRooms, allLabs, allVersions, allEntries, approvedAdjs, existingBookings] =
+        await Promise.all([
+          db.select().from(classrooms),
+          db.select().from(laboratories),
+          db.select().from(timetableVersions),
+          db.select().from(timetableEntries),
+          db
+            .select()
+            .from(scheduleAdjustments)
+            .where(and(eq(scheduleAdjustments.status, 'APPROVED'), eq(scheduleAdjustments.effectiveDate, dateStr))),
+          db.select().from(roomBookings).where(eq(roomBookings.bookingDate, dateStr)),
+        ]);
+
+      const room = kind === 'CLASSROOM' ? allRooms.find((r) => r.id === resId) : undefined;
+      const lab = kind === 'LABORATORY' ? allLabs.find((l) => l.id === resId) : undefined;
+      if (!room && !lab) {
+        res.status(404).json({ error: 'Selected classroom or laboratory not found.' });
+        return;
+      }
+
+      const activeVersionIds = selectLatestActiveVersionIds(
+        allVersions.map((v) => ({
+          id: v.id,
+          sectionId: v.sectionId,
+          versionNumber: v.versionNumber,
+          status: v.status as TimetableStatus,
+        })),
+      );
+      const verMap = new Map(allVersions.map((v) => [v.id, v]));
+
+      const evaluated = evaluateLiveRoomAvailability({
+        rooms: [
+          {
+            id: resId,
+            kind,
+            code: room ? room.roomNumber : lab!.labCode,
+            name: room ? `Classroom ${room.roomNumber}` : lab!.name,
+            building: room ? room.building : lab!.building,
+            floor: room ? room.floor : 1,
+            capacity: room ? room.capacity : lab!.capacity,
+            subType: room ? room.roomType : lab!.labType,
+            departmentId: room ? room.departmentId : lab!.departmentId,
+            departmentCode: '',
+            isShared: room ? room.isShared : lab!.isShared,
+          },
+        ],
+        activeEntries: allEntries
+          .filter((e) => activeVersionIds.has(e.timetableVersionId))
+          .map((e) => {
+            const ver = verMap.get(e.timetableVersionId)!;
+            return {
+              timetableVersionId: e.timetableVersionId,
+              sectionId: ver.sectionId,
+              sectionName: '',
+              dayOfWeek: e.dayOfWeek as DayOfWeek,
+              slotNumber: e.slotNumber,
+              durationSlots: e.durationSlots || 1,
+              facultyId: e.facultyId,
+              classroomId: e.classroomId,
+              laboratoryId: e.laboratoryId,
+            };
+          }),
+        approvedAdjustmentsOnDate: approvedAdjs.map((a) => ({
+          id: a.id,
+          effectiveDate: a.effectiveDate,
+          adjustmentType: a.adjustmentType as AdjustmentType,
+          sectionId: a.sectionId,
+          originalDay: a.originalDay as DayOfWeek,
+          originalSlot: a.originalSlot,
+          targetDay: a.targetDay as DayOfWeek | null,
+          targetSlot: a.targetSlot,
+          durationSlots: a.durationSlots || 1,
+          originalFacultyId: a.originalFacultyId,
+          replacementFacultyId: a.replacementFacultyId,
+          targetClassroomId: a.targetClassroomId,
+          targetLaboratoryId: a.targetLaboratoryId,
+        })),
+        bookingsOnDate: existingBookings.map((b) => ({
+          id: b.id,
+          resourceKind: b.resourceKind as RoomKind,
+          classroomId: b.classroomId,
+          laboratoryId: b.laboratoryId,
+          bookingDate: b.bookingDate,
+          dayOfWeek: b.dayOfWeek as DayOfWeek,
+          slotNumber: b.slotNumber,
+          durationSlots: b.durationSlots,
+          purposeTitle: b.purposeTitle,
+          status: b.status as BookingStatus,
+        })),
+        date: dateStr,
+        dayOfWeek: day,
+        slotNumber: slotNum,
+        durationSlots: dur,
+      });
+
+      if (!evaluated[0]?.isAvailable) {
+        res.status(409).json({
+          error: `Double-booking prevented: ${evaluated[0]?.code ?? 'Room'} is already occupied (${evaluated[0]?.occupiedByLabel ?? 'Conflict'}).`,
+        });
+        return;
+      }
+
+      const canAutoApprove = ['DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'].includes(
+        u.roleCode,
+      );
+      const willApprove = Boolean(approveImmediately !== false) && canAutoApprove;
+
+      const [created] = await db
+        .insert(roomBookings)
+        .values({
+          resourceKind: kind,
+          classroomId: kind === 'CLASSROOM' ? resId : null,
+          laboratoryId: kind === 'LABORATORY' ? resId : null,
+          departmentId: u.departmentId ?? (room ? room.departmentId : lab!.departmentId),
+          bookingDate: dateStr,
+          dayOfWeek: day,
+          slotNumber: slotNum,
+          durationSlots: dur,
+          purposeTitle: String(purposeTitle).trim(),
+          bookingType: String(bookingType || 'EXTRA_LECTURE'),
+          expectedAttendees: Math.max(1, Number(expectedAttendees || 30)),
+          status: willApprove ? 'APPROVED' : 'PENDING_APPROVAL',
+          requestedById: u.id,
+          reviewedById: willApprove ? u.id : null,
+          notes: String(notes || '').trim(),
+          reviewedAt: willApprove ? new Date() : null,
+        })
+        .returning();
+
+      await recordAudit(
+        req,
+        willApprove ? 'ROOM_BOOKING_APPROVED' : 'ROOM_BOOKING_REQUESTED',
+        'room_booking',
+        created.id,
+        { resourceKind: kind, resourceId: resId, date: dateStr, slot: slotNum, purpose: created.purposeTitle },
+      );
+
+      res.status(201).json({ booking: created });
+    } catch (err) {
+      console.error('Room booking failed:', err);
+      res.status(500).json({ error: 'Unable to create ad-hoc room booking.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/room-bookings/:id/decision',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const bookingId = Number(req.params.id);
+      const action = String(req.body?.action || '').toUpperCase();
+      if (!['APPROVE', 'REJECT', 'CANCEL'].includes(action)) {
+        res.status(400).json({ error: 'Action must be APPROVE, REJECT, or CANCEL.' });
+        return;
+      }
+
+      const [existing] = await db
+        .select()
+        .from(roomBookings)
+        .where(eq(roomBookings.id, bookingId))
+        .limit(1);
+      if (!existing) {
+        res.status(404).json({ error: 'Room booking not found.' });
+        return;
+      }
+
+      const canReview = ['DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'].includes(
+        u.roleCode,
+      );
+      if ((action === 'APPROVE' || action === 'REJECT') && !canReview) {
+        res.status(403).json({ error: 'Only academic coordinators or authorities may approve/reject room bookings.' });
+        return;
+      }
+      if (action === 'CANCEL' && !canReview && existing.requestedById !== u.id) {
+        res.status(403).json({ error: 'You may only cancel your own booking request.' });
+        return;
+      }
+
+      const nextStatus = action === 'APPROVE' ? 'APPROVED' : action === 'REJECT' ? 'REJECTED' : 'CANCELLED';
+      const [updated] = await db
+        .update(roomBookings)
+        .set({
+          status: nextStatus,
+          reviewedById: u.id,
+          reviewedAt: new Date(),
+        })
+        .where(eq(roomBookings.id, bookingId))
+        .returning();
+
+      await recordAudit(req, `ROOM_BOOKING_${nextStatus}`, 'room_booking', bookingId, {
+        purpose: updated.purposeTitle,
+        date: updated.bookingDate,
+      });
+
+      res.json({ booking: updated });
+    } catch (err) {
+      console.error('Room booking decision failed:', err);
+      res.status(500).json({ error: 'Unable to update room booking status.' });
+    }
+  },
+);
+
+// ============================================================
+// FACULTY LEAVE SELF-SERVICE & BALANCED COVERAGE WORKFLOW
+// ============================================================
+
+async function computeLeaveCoverageContext(facultyId: number, startDate: string, endDate: string) {
+  const [
+    allDepts,
+    allSecs,
+    allSubj,
+    allFac,
+    allFacSub,
+    allAvail,
+    allRooms,
+    allLabs,
+    allVersions,
+    allEntries,
+    approvedAdjs,
+  ] = await Promise.all([
+    db.select().from(departments),
+    db.select().from(sections),
+    db.select().from(subjects),
+    db.select().from(faculty),
+    db.select().from(facultySubjects),
+    db.select().from(facultyAvailability),
+    db.select().from(classrooms),
+    db.select().from(laboratories),
+    db.select().from(timetableVersions),
+    db.select().from(timetableEntries),
+    db.select().from(scheduleAdjustments).where(eq(scheduleAdjustments.status, 'APPROVED')),
+  ]);
+
+  const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+  const secMap = new Map(allSecs.map((s) => [s.id, s]));
+  const subjMap = new Map(allSubj.map((s) => [s.id, s]));
+  const roomMap = new Map(allRooms.map((r) => [r.id, r]));
+  const labMap = new Map(allLabs.map((l) => [l.id, l]));
+
+  const activeIds = selectLatestActiveVersionIds(
+    allVersions.map((v) => ({
+      id: v.id,
+      sectionId: v.sectionId,
+      versionNumber: v.versionNumber,
+      status: v.status as TimetableStatus,
+    })),
+  );
+  const verMap = new Map(allVersions.map((v) => [v.id, v]));
+
+  const activeEntries = allEntries.filter((e) => activeIds.has(e.timetableVersionId));
+  const dutyCounts: Record<number, number> = {};
+  for (const adj of approvedAdjs) {
+    if (adj.replacementFacultyId && adj.adjustmentType === 'SUBSTITUTION') {
+      dutyCounts[adj.replacementFacultyId] = (dutyCounts[adj.replacementFacultyId] ?? 0) + 1;
+    }
+  }
+
+  const suggestions = buildBalancedLeaveCoveragePlan({
+    facultyId,
+    startDate,
+    endDate,
+    affectedCandidateEntries: activeEntries.map((e) => {
+      const ver = verMap.get(e.timetableVersionId)!;
+      const sec = secMap.get(ver.sectionId);
+      const subj = e.subjectId ? subjMap.get(e.subjectId) : undefined;
+      const room = e.classroomId ? roomMap.get(e.classroomId) : undefined;
+      const lab = e.laboratoryId ? labMap.get(e.laboratoryId) : undefined;
+      return {
+        timetableVersionId: e.timetableVersionId,
+        timetableEntryId: e.id,
+        departmentId: ver.departmentId,
+        sectionId: ver.sectionId,
+        sectionName: sec?.name ?? '',
+        studentCount: sec?.studentCount ?? 60,
+        dayOfWeek: e.dayOfWeek as DayOfWeek,
+        slotNumber: e.slotNumber,
+        durationSlots: e.durationSlots || 1,
+        subjectId: e.subjectId,
+        subjectCode: subj?.code ?? '',
+        subjectName: subj?.name ?? '',
+        entryType: e.entryType as 'THEORY' | 'PRACTICAL' | 'TUTORIAL' | 'FIXED_EVENT',
+        facultyId: e.facultyId,
+        classroomId: e.classroomId,
+        laboratoryId: e.laboratoryId,
+        roomLabel: lab?.labCode ?? room?.roomNumber ?? 'TBD',
+      };
+    }),
+    facultyList: allFac.map((f) => ({
+      ...f,
+      departmentCode: deptMap.get(f.departmentId)?.code ?? '',
+    })),
+    facultySubjectMappings: allFacSub.map((fs) => ({
+      facultyId: fs.facultyId,
+      subjectId: fs.subjectId,
+    })),
+    facultyAvailability: allAvail.map((a) => ({
+      facultyId: a.facultyId,
+      dayOfWeek: a.dayOfWeek as DayOfWeek,
+      slotNumber: a.slotNumber,
+      isAvailable: a.isAvailable,
+    })),
+    allActiveEntries: activeEntries.map((e) => {
+      const ver = verMap.get(e.timetableVersionId)!;
+      return {
+        timetableVersionId: e.timetableVersionId,
+        sectionId: ver.sectionId,
+        sectionName: secMap.get(ver.sectionId)?.name ?? '',
+        dayOfWeek: e.dayOfWeek as DayOfWeek,
+        slotNumber: e.slotNumber,
+        durationSlots: e.durationSlots || 1,
+        facultyId: e.facultyId,
+        classroomId: e.classroomId,
+        laboratoryId: e.laboratoryId,
+      };
+    }),
+    existingApprovedAdjustments: approvedAdjs.map((a) => ({
+      id: a.id,
+      effectiveDate: a.effectiveDate,
+      adjustmentType: a.adjustmentType as AdjustmentType,
+      sectionId: a.sectionId,
+      originalDay: a.originalDay as DayOfWeek,
+      originalSlot: a.originalSlot,
+      targetDay: a.targetDay as DayOfWeek | null,
+      targetSlot: a.targetSlot,
+      durationSlots: a.durationSlots || 1,
+      originalFacultyId: a.originalFacultyId,
+      replacementFacultyId: a.replacementFacultyId,
+      targetClassroomId: a.targetClassroomId,
+      targetLaboratoryId: a.targetLaboratoryId,
+    })),
+    existingDutyCounts: dutyCounts,
+  });
+
+  return { suggestions, dutyCounts, allFac };
+}
+
+apiRouter.get('/leave-requests', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.authUser!;
+    const [allLeaves, allFac, allDepts, allUsers, approvedAdjs] = await Promise.all([
+      db.select().from(facultyLeaveRequests).orderBy(desc(facultyLeaveRequests.createdAt)),
+      db.select().from(faculty),
+      db.select().from(departments),
+      db.select().from(users),
+      db.select().from(scheduleAdjustments).where(eq(scheduleAdjustments.status, 'APPROVED')),
+    ]);
+
+    const facMap = new Map(allFac.map((f) => [f.id, f]));
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+    const userMap = new Map(allUsers.map((x) => [x.id, x]));
+
+    let visible = allLeaves;
+    if (u.roleCode === 'FACULTY') {
+      const ownFac = allFac.find((f) => f.userId === u.id || f.email === u.email);
+      visible = visible.filter((l) => l.requestedById === u.id || (ownFac && l.facultyId === ownFac.id));
+    } else if ((u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && u.departmentId) {
+      visible = visible.filter((l) => l.departmentId === u.departmentId);
+    }
+
+    const dutyCountMap = new Map<number, number>();
+    for (const adj of approvedAdjs) {
+      if (adj.replacementFacultyId && adj.adjustmentType === 'SUBSTITUTION') {
+        dutyCountMap.set(adj.replacementFacultyId, (dutyCountMap.get(adj.replacementFacultyId) ?? 0) + 1);
+      }
+    }
+
+    const scopedFac =
+      (u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') && u.departmentId
+        ? allFac.filter((f) => f.departmentId === u.departmentId)
+        : allFac;
+
+    const dutyBalance = scopedFac
+      .map((f) => ({
+        facultyId: f.id,
+        fullName: f.fullName,
+        employeeCode: f.employeeCode,
+        departmentCode: deptMap.get(f.departmentId)?.code ?? '',
+        designation: f.designation,
+        coverDutiesCount: dutyCountMap.get(f.id) ?? 0,
+        maxWeeklyHours: f.maxWeeklyHours,
+      }))
+      .sort((a, b) => a.coverDutiesCount - b.coverDutiesCount);
+
+    res.json({
+      leaveRequests: visible.map((l) => ({
+        ...l,
+        facultyName: facMap.get(l.facultyId)?.fullName ?? 'Faculty',
+        employeeCode: facMap.get(l.facultyId)?.employeeCode ?? '',
+        departmentCode: deptMap.get(l.departmentId)?.code ?? '',
+        requestedByName: userMap.get(l.requestedById)?.fullName ?? '',
+        reviewedByName: l.reviewedById ? userMap.get(l.reviewedById)?.fullName ?? null : null,
+      })),
+      dutyBalance,
+    });
+  } catch (err) {
+    console.error('Failed to list leave requests:', err);
+    res.status(500).json({ error: 'Unable to load faculty leave requests.' });
+  }
+});
+
+apiRouter.post(
+  '/leave-requests/preview',
+  requireAuth,
+  requireRoles('FACULTY', 'DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const allFac = await db.select().from(faculty);
+      let targetFacId = Number(req.body?.facultyId || 0);
+      if (!targetFacId && u.roleCode === 'FACULTY') {
+        targetFacId = allFac.find((f) => f.userId === u.id || f.email === u.email)?.id ?? 0;
+      }
+      const startDate = String(req.body?.startDate || '').slice(0, 10);
+      const endDate = String(req.body?.endDate || startDate).slice(0, 10);
+
+      if (!targetFacId || !startDate) {
+        res.status(400).json({ error: 'Faculty member and start date are required.' });
+        return;
+      }
+
+      const { suggestions } = await computeLeaveCoverageContext(targetFacId, startDate, endDate);
+      res.json({
+        facultyId: targetFacId,
+        startDate,
+        endDate,
+        affectedSessionsCount: suggestions.length,
+        suggestions,
+      });
+    } catch (err) {
+      console.error('Leave preview failed:', err);
+      res.status(500).json({ error: 'Unable to compute affected sessions for leave range.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/leave-requests',
+  requireAuth,
+  requireRoles('FACULTY', 'DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const allFac = await db.select().from(faculty);
+      let targetFacId = Number(req.body?.facultyId || 0);
+      if (!targetFacId || u.roleCode === 'FACULTY') {
+        const own = allFac.find((f) => f.userId === u.id || f.email === u.email);
+        if (u.roleCode === 'FACULTY' && own) targetFacId = own.id;
+      }
+      const fac = allFac.find((f) => f.id === targetFacId);
+      if (!fac) {
+        res.status(404).json({ error: 'Faculty profile not found.' });
+        return;
+      }
+
+      const startDate = String(req.body?.startDate || '').slice(0, 10);
+      const endDate = String(req.body?.endDate || startDate).slice(0, 10);
+      const leaveType = String(req.body?.leaveType || 'CASUAL').toUpperCase();
+      const reason = String(req.body?.reason || '').trim();
+      if (!startDate || !endDate || !reason) {
+        res.status(400).json({ error: 'Start date, end date, and leave reason are required.' });
+        return;
+      }
+
+      const { suggestions } = await computeLeaveCoverageContext(fac.id, startDate, endDate);
+      const proposedCoverage = Array.isArray(req.body?.proposedCoverage)
+        ? req.body.proposedCoverage
+        : suggestions.map((s) => ({
+            effectiveDate: s.effectiveDate,
+            dayOfWeek: s.dayOfWeek,
+            slotNumber: s.slotNumber,
+            timetableVersionId: s.timetableVersionId,
+            timetableEntryId: s.timetableEntryId,
+            sectionId: s.sectionId,
+            sectionName: s.sectionName,
+            subjectCode: s.subjectCode,
+            subjectName: s.subjectName,
+            replacementFacultyId: s.suggestedFacultyId,
+            replacementFacultyName: s.suggestedFacultyName,
+            action: s.action,
+          }));
+
+      const [created] = await db
+        .insert(facultyLeaveRequests)
+        .values({
+          facultyId: fac.id,
+          departmentId: fac.departmentId,
+          leaveType,
+          startDate,
+          endDate,
+          reason,
+          affectedSessionsCount: proposedCoverage.length,
+          proposedCoverage,
+          status: 'PENDING_APPROVAL',
+          requestedById: u.id,
+        })
+        .returning();
+
+      await recordAudit(req, 'FACULTY_LEAVE_REQUESTED', 'faculty_leave', created.id, {
+        facultyName: fac.fullName,
+        startDate,
+        endDate,
+        affectedSessionsCount: created.affectedSessionsCount,
+      });
+
+      res.status(201).json({ leaveRequest: created });
+    } catch (err) {
+      console.error('Create leave request failed:', err);
+      res.status(500).json({ error: 'Unable to submit faculty leave request.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/leave-requests/:id/decision',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const leaveId = Number(req.params.id);
+      const action = String(req.body?.action || '').toUpperCase();
+      const remarks = String(req.body?.remarks || '').trim();
+      const coverageOverrides = Array.isArray(req.body?.coverage) ? req.body.coverage : null;
+
+      if (!['APPROVE', 'REJECT'].includes(action)) {
+        res.status(400).json({ error: 'Action must be APPROVE or REJECT.' });
+        return;
+      }
+
+      const [existing] = await db
+        .select()
+        .from(facultyLeaveRequests)
+        .where(eq(facultyLeaveRequests.id, leaveId))
+        .limit(1);
+      if (!existing) {
+        res.status(404).json({ error: 'Leave request not found.' });
+        return;
+      }
+      if (
+        (u.roleCode === 'DEPT_COORDINATOR' || u.roleCode === 'HOD') &&
+        existing.departmentId !== u.departmentId
+      ) {
+        res.status(403).json({ error: 'Department authorities may only review leaves in their department.' });
+        return;
+      }
+
+      if (action === 'REJECT') {
+        const [updated] = await db
+          .update(facultyLeaveRequests)
+          .set({
+            status: 'REJECTED',
+            reviewedById: u.id,
+            reviewRemarks: remarks || 'Declined by academic authority.',
+            reviewedAt: new Date(),
+          })
+          .where(eq(facultyLeaveRequests.id, leaveId))
+          .returning();
+        await recordAudit(req, 'FACULTY_LEAVE_REJECTED', 'faculty_leave', leaveId, { remarks });
+        res.json({ leaveRequest: updated, createdAdjustmentsCount: 0 });
+        return;
+      }
+
+      // Approve: materialize balanced conflict-free schedule adjustments & notify!
+      const coveragePlan = coverageOverrides ?? existing.proposedCoverage ?? [];
+      const createdIds: number[] = [];
+
+      for (const item of coveragePlan) {
+        if (!item.timetableVersionId || !item.timetableEntryId) continue;
+        const [entry] = await db
+          .select()
+          .from(timetableEntries)
+          .where(eq(timetableEntries.id, Number(item.timetableEntryId)))
+          .limit(1);
+        if (!entry) continue;
+
+        const isSub = item.action !== 'CANCEL' && Boolean(item.replacementFacultyId);
+        const [adj] = await db
+          .insert(scheduleAdjustments)
+          .values({
+            timetableVersionId: Number(item.timetableVersionId),
+            timetableEntryId: entry.id,
+            departmentId: existing.departmentId,
+            sectionId: Number(item.sectionId),
+            adjustmentType: isSub ? 'SUBSTITUTION' : 'CANCELLATION',
+            effectiveDate: String(item.effectiveDate),
+            originalDay: entry.dayOfWeek,
+            originalSlot: entry.slotNumber,
+            durationSlots: entry.durationSlots || 1,
+            subjectId: entry.subjectId,
+            originalFacultyId: existing.facultyId,
+            replacementFacultyId: isSub ? Number(item.replacementFacultyId) : null,
+            targetDay: entry.dayOfWeek,
+            targetSlot: entry.slotNumber,
+            targetClassroomId: entry.classroomId,
+            targetLaboratoryId: entry.laboratoryId,
+            reason: `${existing.leaveType} Leave: ${existing.reason}`,
+            status: 'APPROVED',
+            requestedById: existing.requestedById,
+            reviewedById: u.id,
+            reviewRemarks: remarks || 'Auto-covered via balanced leave approval workflow.',
+            reviewedAt: new Date(),
+          })
+          .returning();
+
+        createdIds.push(adj.id);
+        await dispatchAdjustmentNotifications(adj.id);
+      }
+
+      const [updated] = await db
+        .update(facultyLeaveRequests)
+        .set({
+          status: 'APPROVED',
+          proposedCoverage: coveragePlan,
+          reviewedById: u.id,
+          reviewRemarks: remarks || `Approved with ${createdIds.length} balanced schedule update(s).`,
+          reviewedAt: new Date(),
+        })
+        .where(eq(facultyLeaveRequests.id, leaveId))
+        .returning();
+
+      await recordAudit(req, 'FACULTY_LEAVE_APPROVED', 'faculty_leave', leaveId, {
+        createdAdjustmentsCount: createdIds.length,
+      });
+
+      res.json({ leaveRequest: updated, createdAdjustmentsCount: createdIds.length });
+    } catch (err) {
+      console.error('Leave decision failed:', err);
+      res.status(500).json({ error: 'Unable to process faculty leave decision.' });
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Bulk CSV / Excel Import & Semester Rollover Wizard APIs
+// ---------------------------------------------------------------------------
+
+const VALID_IMPORT_ENTITIES: ImportEntityType[] = [
+  'FACULTY',
+  'CLASSROOMS',
+  'LABORATORIES',
+  'SUBJECTS',
+  'SECTIONS',
+];
+
+async function buildImportContext(): Promise<{
+  context: ExistingImportContext;
+  depts: Array<typeof departments.$inferSelect>;
+  instId: number;
+  activeYear: typeof academicYears.$inferSelect | undefined;
+  allSemesters: Array<typeof semesters.$inferSelect>;
+  allFaculty: Array<typeof faculty.$inferSelect>;
+  allRooms: Array<typeof classrooms.$inferSelect>;
+  allLabs: Array<typeof laboratories.$inferSelect>;
+  allSubjects: Array<typeof subjects.$inferSelect>;
+  allSections: Array<typeof sections.$inferSelect>;
+}> {
+  const [insts, depts, years, allSemesters, allFaculty, allRooms, allLabs, allSubjects, allSections] =
+    await Promise.all([
+      db.select().from(institutions),
+      db.select().from(departments),
+      db.select().from(academicYears),
+      db.select().from(semesters),
+      db.select().from(faculty),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(subjects),
+      db.select().from(sections),
+    ]);
+
+  const deptById = new Map(depts.map((d) => [d.id, d]));
+  const semById = new Map(allSemesters.map((s) => [s.id, s]));
+  const activeYear = years.find((y) => y.isActive) ?? years[0];
+
+  const existingSectionKeys = allSections.map((sec) => {
+    const deptCode = deptById.get(sec.departmentId)?.code ?? '';
+    const semNum = semById.get(sec.semesterId)?.number ?? 0;
+    return `${deptCode.toUpperCase()}::${semNum}::${sec.name.toUpperCase()}`;
+  });
+
+  return {
+    context: {
+      departmentCodes: depts.map((d) => d.code),
+      existingFacultyCodes: allFaculty.map((f) => f.employeeCode),
+      existingFacultyEmails: allFaculty.map((f) => f.email),
+      existingRoomNumbers: allRooms.map((r) => r.roomNumber),
+      existingLabCodes: allLabs.map((l) => l.labCode),
+      existingSubjectCodes: allSubjects.map((s) => s.code),
+      existingSectionKeys,
+    },
+    depts,
+    instId: insts[0]?.id ?? 1,
+    activeYear,
+    allSemesters,
+    allFaculty,
+    allRooms,
+    allLabs,
+    allSubjects,
+    allSections,
+  };
+}
+
+apiRouter.post(
+  '/import/preview',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const entityType = String(req.body?.entityType ?? '').toUpperCase() as ImportEntityType;
+      const rows = Array.isArray(req.body?.rows)
+        ? (req.body.rows as Array<Record<string, string>>)
+        : [];
+      if (!VALID_IMPORT_ENTITIES.includes(entityType)) {
+        res.status(400).json({ error: 'Unsupported import entityType.' });
+        return;
+      }
+      if (rows.length > 500) {
+        res.status(400).json({ error: 'Maximum 500 rows allowed per import batch.' });
+        return;
+      }
+      const { context, depts } = await buildImportContext();
+      const validation = validateImportRows(entityType, rows, context);
+      res.json({
+        validation,
+        availableDepartments: depts.map((d) => ({ code: d.code, name: d.name })),
+      });
+    } catch (err) {
+      console.error('Import preview failed:', err);
+      res.status(500).json({ error: 'Unable to validate uploaded rows.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/import/commit',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const entityType = String(req.body?.entityType ?? '').toUpperCase() as ImportEntityType;
+      const rows = Array.isArray(req.body?.rows)
+        ? (req.body.rows as Array<Record<string, string>>)
+        : [];
+      const skipInvalid = req.body?.skipInvalid !== false;
+
+      if (!VALID_IMPORT_ENTITIES.includes(entityType)) {
+        res.status(400).json({ error: 'Unsupported import entityType.' });
+        return;
+      }
+      if (rows.length === 0) {
+        res.status(400).json({ error: 'No rows provided for import.' });
+        return;
+      }
+      if (rows.length > 500) {
+        res.status(400).json({ error: 'Maximum 500 rows allowed per import batch.' });
+        return;
+      }
+
+      const {
+        context,
+        depts,
+        instId,
+        activeYear,
+        allSemesters,
+        allFaculty,
+        allRooms,
+        allLabs,
+        allSubjects,
+        allSections,
+      } = await buildImportContext();
+
+      const validation = validateImportRows(entityType, rows, context);
+      if (!skipInvalid && validation.summary.errorCount > 0) {
+        res.status(400).json({
+          error: `Batch contains ${validation.summary.errorCount} validation error(s). Fix rows or enable skip-invalid.`,
+          validation,
+        });
+        return;
+      }
+
+      const deptByCode = new Map(depts.map((d) => [d.code.toUpperCase(), d]));
+      let created = 0;
+      let updated = 0;
+      const skippedErrors = validation.summary.errorCount;
+
+      const validRows = validation.rows.filter((r) => r.action !== 'ERROR');
+
+      for (const item of validRows) {
+        const n = item.normalized;
+        if (entityType === 'FACULTY') {
+          const dept = deptByCode.get(String(n.departmentCode));
+          if (!dept) continue;
+          const existing = allFaculty.find(
+            (f) =>
+              f.employeeCode.toUpperCase() === String(n.employeeCode) ||
+              f.email.toLowerCase() === String(n.email),
+          );
+          if (existing) {
+            await db
+              .update(faculty)
+              .set({
+                fullName: String(n.fullName),
+                email: String(n.email),
+                designation: String(n.designation),
+                departmentId: dept.id,
+                maxWeeklyHours: Number(n.maxWeeklyHours),
+                maxDailyHours: Number(n.maxDailyHours),
+                specialization: String(n.specialization ?? ''),
+              })
+              .where(eq(faculty.id, existing.id));
+            updated++;
+          } else {
+            await db.insert(faculty).values({
+              employeeCode: String(n.employeeCode),
+              fullName: String(n.fullName),
+              email: String(n.email),
+              designation: String(n.designation),
+              departmentId: dept.id,
+              maxWeeklyHours: Number(n.maxWeeklyHours),
+              maxDailyHours: Number(n.maxDailyHours),
+              specialization: String(n.specialization ?? ''),
+            });
+            created++;
+          }
+        } else if (entityType === 'CLASSROOMS') {
+          const dept = n.departmentCode ? deptByCode.get(String(n.departmentCode)) : null;
+          const existing = allRooms.find(
+            (r) => r.roomNumber.toUpperCase() === String(n.roomNumber),
+          );
+          if (existing) {
+            await db
+              .update(classrooms)
+              .set({
+                building: String(n.building),
+                floor: Number(n.floor),
+                capacity: Number(n.capacity),
+                roomType: String(n.roomType),
+                departmentId: dept?.id ?? null,
+                hasProjector: Boolean(n.hasProjector),
+                isShared: Boolean(n.isShared),
+              })
+              .where(eq(classrooms.id, existing.id));
+            updated++;
+          } else {
+            await db.insert(classrooms).values({
+              institutionId: instId,
+              departmentId: dept?.id ?? null,
+              roomNumber: String(n.roomNumber),
+              building: String(n.building),
+              floor: Number(n.floor),
+              capacity: Number(n.capacity),
+              roomType: String(n.roomType),
+              hasProjector: Boolean(n.hasProjector),
+              isShared: Boolean(n.isShared),
+            });
+            created++;
+          }
+        } else if (entityType === 'LABORATORIES') {
+          const dept = n.departmentCode ? deptByCode.get(String(n.departmentCode)) : null;
+          const existing = allLabs.find((l) => l.labCode.toUpperCase() === String(n.labCode));
+          if (existing) {
+            await db
+              .update(laboratories)
+              .set({
+                name: String(n.name),
+                building: String(n.building),
+                capacity: Number(n.capacity),
+                labType: String(n.labType),
+                departmentId: dept?.id ?? null,
+                equipmentSummary: String(n.equipmentSummary ?? ''),
+                isShared: Boolean(n.isShared),
+              })
+              .where(eq(laboratories.id, existing.id));
+            updated++;
+          } else {
+            await db.insert(laboratories).values({
+              institutionId: instId,
+              departmentId: dept?.id ?? null,
+              labCode: String(n.labCode),
+              name: String(n.name),
+              building: String(n.building),
+              capacity: Number(n.capacity),
+              labType: String(n.labType),
+              equipmentSummary: String(n.equipmentSummary ?? ''),
+              isShared: Boolean(n.isShared),
+            });
+            created++;
+          }
+        } else if (entityType === 'SUBJECTS') {
+          const dept = deptByCode.get(String(n.departmentCode));
+          if (!dept) continue;
+          const existing = allSubjects.find((s) => s.code.toUpperCase() === String(n.code));
+          if (existing) {
+            await db
+              .update(subjects)
+              .set({
+                name: String(n.name),
+                departmentId: dept.id,
+                semesterNumber: Number(n.semesterNumber),
+                category: String(n.category),
+                subjectType: String(n.subjectType),
+                lectureHoursPerWeek: Number(n.lectureHoursPerWeek),
+                practicalHoursPerWeek: Number(n.practicalHoursPerWeek),
+                practicalBlockDuration: Number(n.practicalBlockDuration),
+                credits: Number(n.credits),
+                requiredLabType: n.requiredLabType ? String(n.requiredLabType) : null,
+              })
+              .where(eq(subjects.id, existing.id));
+            updated++;
+          } else {
+            await db.insert(subjects).values({
+              departmentId: dept.id,
+              semesterNumber: Number(n.semesterNumber),
+              code: String(n.code),
+              name: String(n.name),
+              category: String(n.category),
+              subjectType: String(n.subjectType),
+              lectureHoursPerWeek: Number(n.lectureHoursPerWeek),
+              practicalHoursPerWeek: Number(n.practicalHoursPerWeek),
+              practicalBlockDuration: Number(n.practicalBlockDuration),
+              credits: Number(n.credits),
+              requiredLabType: n.requiredLabType ? String(n.requiredLabType) : null,
+            });
+            created++;
+          }
+        } else if (entityType === 'SECTIONS') {
+          const dept = deptByCode.get(String(n.departmentCode));
+          if (!dept || !activeYear) continue;
+          const semNum = Number(n.semesterNumber);
+          let sem = allSemesters.find(
+            (s) => s.departmentId === dept.id && s.number === semNum && s.academicYearId === activeYear.id,
+          );
+          if (!sem) {
+            const [newSem] = await db
+              .insert(semesters)
+              .values({
+                academicYearId: activeYear.id,
+                departmentId: dept.id,
+                number: semNum,
+                name: `Semester ${semNum}`,
+                isActive: true,
+              })
+              .returning();
+            sem = newSem;
+            allSemesters.push(newSem);
+          }
+          const existing = allSections.find(
+            (sec) =>
+              sec.departmentId === dept.id &&
+              sec.semesterId === sem!.id &&
+              sec.name.toUpperCase() === String(n.name),
+          );
+          if (existing) {
+            await db
+              .update(sections)
+              .set({
+                studentCount: Number(n.studentCount),
+                advisorName: String(n.advisorName),
+                batchYear: String(n.batchYear),
+              })
+              .where(eq(sections.id, existing.id));
+            updated++;
+          } else {
+            await db.insert(sections).values({
+              semesterId: sem.id,
+              departmentId: dept.id,
+              name: String(n.name),
+              studentCount: Number(n.studentCount),
+              advisorName: String(n.advisorName),
+              batchYear: String(n.batchYear),
+            });
+            created++;
+          }
+        }
+      }
+
+      await recordAudit(req, 'BULK_IMPORT_COMMITTED', `bulk_${entityType.toLowerCase()}`, entityType, {
+        created,
+        updated,
+        skippedErrors,
+        totalSubmitted: rows.length,
+      });
+
+      res.json({
+        entityType,
+        created,
+        updated,
+        skippedErrors,
+        validation,
+      });
+    } catch (err) {
+      console.error('Import commit failed:', err);
+      res.status(500).json({ error: 'Unable to commit bulk import batch.' });
+    }
+  },
+);
+
+async function computeRolloverState(params: {
+  sourceAcademicYearId: number;
+  targetAcademicYearName: string;
+  targetTerm: string;
+  departmentId?: number | null;
+  advanceSemesterNumber: boolean;
+  carryOverDutyBalance: boolean;
+  cloneEntries: boolean;
+}) {
+  const [years, depts, allSems, allSecs, allVers, allEntries, allFac, allRooms, allLabs, approvedAdjs] =
+    await Promise.all([
+      db.select().from(academicYears).orderBy(desc(academicYears.id)),
+      db.select().from(departments),
+      db.select().from(semesters),
+      db.select().from(sections),
+      db.select().from(timetableVersions),
+      db.select().from(timetableEntries),
+      db.select().from(faculty),
+      db.select().from(classrooms),
+      db.select().from(laboratories),
+      db.select().from(scheduleAdjustments).where(eq(scheduleAdjustments.status, 'APPROVED')),
+    ]);
+
+  const sourceYear = years.find((y) => y.id === params.sourceAcademicYearId) ?? years.find((y) => y.isActive) ?? years[0];
+  if (!sourceYear) {
+    throw new Error('No academic year found.');
+  }
+
+  const targetYearExisting = years.find(
+    (y) =>
+      y.name.toLowerCase() === params.targetAcademicYearName.trim().toLowerCase() &&
+      y.term.toLowerCase() === params.targetTerm.trim().toLowerCase(),
+  );
+
+  const deptById = new Map(depts.map((d) => [d.id, d]));
+  const semById = new Map(allSems.map((s) => [s.id, s]));
+  const roomById = new Map(allRooms.map((r) => [r.id, r]));
+  const labById = new Map(allLabs.map((l) => [l.id, l]));
+
+  const sourceSemIds = new Set(allSems.filter((s) => s.academicYearId === sourceYear.id).map((s) => s.id));
+  const targetSemIds = targetYearExisting
+    ? new Set(allSems.filter((s) => s.academicYearId === targetYearExisting.id).map((s) => s.id))
+    : new Set<number>();
+
+  const existingTargetSectionKeys = allSecs
+    .filter((sec) => targetSemIds.has(sec.semesterId))
+    .map((sec) => {
+      const semNum = semById.get(sec.semesterId)?.number ?? 0;
+      return `${sec.departmentId}::${semNum}::${sec.name.toUpperCase()}`;
+    });
+
+  const activeSourceVersionIds = selectLatestActiveVersionIds(
+    allVers
+      .filter((v) => v.academicYearId === sourceYear.id)
+      .map((v) => ({
+        id: v.id,
+        sectionId: v.sectionId,
+        versionNumber: v.versionNumber,
+        status: v.status as TimetableStatus,
+      })),
+  );
+  const versionById = new Map(allVers.map((v) => [v.id, v]));
+
+  const sourceSections = allSecs.filter((sec) => {
+    if (!sourceSemIds.has(sec.semesterId)) return false;
+    if (params.departmentId && sec.departmentId !== params.departmentId) return false;
+    return true;
+  });
+
+  const coverCounts = new Map<number, number>();
+  for (const adj of approvedAdjs) {
+    if (adj.replacementFacultyId) {
+      coverCounts.set(adj.replacementFacultyId, (coverCounts.get(adj.replacementFacultyId) ?? 0) + 1);
+    }
+  }
+
+  const rolloverSections: RolloverSourceSection[] = sourceSections.map((sec) => {
+    const sem = semById.get(sec.semesterId);
+    const dept = deptById.get(sec.departmentId);
+    const matchedVer = allVers.find(
+      (v) => v.sectionId === sec.id && activeSourceVersionIds.has(v.id),
+    );
+    const entries = matchedVer
+      ? allEntries.filter((e) => e.timetableVersionId === matchedVer.id)
+      : [];
+
+    const facHoursMap = new Map<number, number>();
+    const capWarnings = new Set<string>();
+    for (const entry of entries) {
+      const dur = entry.durationSlots || 1;
+      if (entry.facultyId) {
+        facHoursMap.set(entry.facultyId, (facHoursMap.get(entry.facultyId) ?? 0) + dur);
+      }
+      if (entry.classroomId) {
+        const rm = roomById.get(entry.classroomId);
+        if (rm && rm.capacity < sec.studentCount) {
+          capWarnings.add(`Room ${rm.roomNumber} cap ${rm.capacity} < ${sec.studentCount} students`);
+        }
+      }
+      if (entry.laboratoryId) {
+        const lb = labById.get(entry.laboratoryId);
+        if (lb && lb.capacity < sec.studentCount) {
+          capWarnings.add(`Lab ${lb.labCode} cap ${lb.capacity} < ${sec.studentCount} students`);
+        }
+      }
+    }
+
+    return {
+      sectionId: sec.id,
+      sectionName: sec.name,
+      departmentId: sec.departmentId,
+      departmentCode: dept?.code ?? 'DEPT',
+      semesterNumber: sem?.number ?? 1,
+      studentCount: sec.studentCount,
+      advisorName: sec.advisorName,
+      batchYear: sec.batchYear,
+      latestVersionId: matchedVer?.id ?? null,
+      latestVersionTitle: matchedVer?.title ?? null,
+      latestVersionStatus: matchedVer?.status ?? null,
+      entryCount: entries.length,
+      facultyHours: Array.from(facHoursMap.entries()).map(([facultyId, hours]) => ({
+        facultyId,
+        hours,
+      })),
+      capacityWarnings: Array.from(capWarnings),
+    };
+  });
+
+  const plan = buildRolloverPlan({
+    sourceAcademicYearLabel: `${sourceYear.name} ${sourceYear.term}`,
+    targetAcademicYearName: params.targetAcademicYearName.trim(),
+    targetTerm: params.targetTerm.trim(),
+    advanceSemesterNumber: params.advanceSemesterNumber,
+    carryOverDutyBalance: params.carryOverDutyBalance,
+    cloneEntries: params.cloneEntries,
+    sections: rolloverSections,
+    existingTargetSectionKeys,
+    facultyDirectory: allFac
+      .filter((f) => !params.departmentId || f.departmentId === params.departmentId)
+      .map((f) => ({
+        facultyId: f.id,
+        employeeCode: f.employeeCode,
+        fullName: f.fullName,
+        departmentCode: deptById.get(f.departmentId)?.code ?? 'DEPT',
+        maxWeeklyHours: f.maxWeeklyHours,
+        activeCoverDuties: coverCounts.get(f.id) ?? 0,
+      })),
+  });
+
+  return {
+    plan,
+    sourceYear,
+    targetYearExisting,
+    depts,
+    allSems,
+    allSecs,
+    allEntries,
+    versionById,
+  };
+}
+
+apiRouter.get(
+  '/rollover/context',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const [years, depts, allSems, allSecs, allVers, approvedAdjs] = await Promise.all([
+        db.select().from(academicYears).orderBy(desc(academicYears.id)),
+        db.select().from(departments),
+        db.select().from(semesters),
+        db.select().from(sections),
+        db.select().from(timetableVersions),
+        db.select().from(scheduleAdjustments).where(eq(scheduleAdjustments.status, 'APPROVED')),
+      ]);
+
+      const enrichedYears = years.map((y) => {
+        const semIds = new Set(allSems.filter((s) => s.academicYearId === y.id).map((s) => s.id));
+        const secCount = allSecs.filter((sec) => semIds.has(sec.semesterId)).length;
+        const verCount = allVers.filter((v) => v.academicYearId === y.id).length;
+        return {
+          ...y,
+          sectionCount: secCount,
+          versionCount: verCount,
+        };
+      });
+
+      res.json({
+        academicYears: enrichedYears,
+        departments: depts.map((d) => ({ id: d.id, code: d.code, name: d.name })),
+        activeCoverDutiesCount: approvedAdjs.filter((a) => Boolean(a.replacementFacultyId)).length,
+      });
+    } catch (err) {
+      console.error('Rollover context load failed:', err);
+      res.status(500).json({ error: 'Unable to load rollover context.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/rollover/preview',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const sourceAcademicYearId = Number(req.body?.sourceAcademicYearId || 0);
+      const targetAcademicYearName = String(req.body?.targetAcademicYearName || '2026-27').trim();
+      const targetTerm = String(req.body?.targetTerm || 'Even Semester').trim();
+      const departmentId = req.body?.departmentId ? Number(req.body.departmentId) : null;
+      const advanceSemesterNumber = req.body?.advanceSemesterNumber !== false;
+      const carryOverDutyBalance = req.body?.carryOverDutyBalance !== false;
+      const cloneEntries = req.body?.cloneEntries !== false;
+
+      if (!targetAcademicYearName || !targetTerm) {
+        res.status(400).json({ error: 'Target academic year name and term are required.' });
+        return;
+      }
+
+      const { plan, sourceYear, targetYearExisting } = await computeRolloverState({
+        sourceAcademicYearId,
+        targetAcademicYearName,
+        targetTerm,
+        departmentId,
+        advanceSemesterNumber,
+        carryOverDutyBalance,
+        cloneEntries,
+      });
+
+      res.json({
+        sourceAcademicYear: sourceYear,
+        targetAlreadyExists: Boolean(targetYearExisting),
+        targetAcademicYearId: targetYearExisting?.id ?? null,
+        plan,
+      });
+    } catch (err) {
+      console.error('Rollover preview failed:', err);
+      res.status(500).json({ error: 'Unable to generate rollover preview.' });
+    }
+  },
+);
+
+apiRouter.post(
+  '/rollover/execute',
+  requireAuth,
+  requireRoles('DEPT_COORDINATOR', 'INSTITUTE_COORDINATOR', 'HOD', 'ACADEMIC_DEAN', 'PRINCIPAL'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const u = req.authUser!;
+      const sourceAcademicYearId = Number(req.body?.sourceAcademicYearId || 0);
+      const targetAcademicYearName = String(req.body?.targetAcademicYearName || '').trim();
+      const targetTerm = String(req.body?.targetTerm || '').trim();
+      const departmentId = req.body?.departmentId ? Number(req.body.departmentId) : null;
+      const advanceSemesterNumber = req.body?.advanceSemesterNumber !== false;
+      const carryOverDutyBalance = req.body?.carryOverDutyBalance !== false;
+      const cloneEntries = req.body?.cloneEntries !== false;
+      const startDate = String(req.body?.startDate || '2027-01-11').slice(0, 10);
+      const endDate = String(req.body?.endDate || '2027-05-28').slice(0, 10);
+
+      if (!targetAcademicYearName || !targetTerm) {
+        res.status(400).json({ error: 'Target academic year name and term are required.' });
+        return;
+      }
+
+      const { plan, sourceYear, targetYearExisting, allSems, allSecs, allEntries } =
+        await computeRolloverState({
+          sourceAcademicYearId,
+          targetAcademicYearName,
+          targetTerm,
+          departmentId,
+          advanceSemesterNumber,
+          carryOverDutyBalance,
+          cloneEntries,
+        });
+
+      let targetYear = targetYearExisting;
+      if (!targetYear) {
+        const [createdYear] = await db
+          .insert(academicYears)
+          .values({
+            institutionId: sourceYear.institutionId,
+            name: targetAcademicYearName,
+            term: targetTerm,
+            startDate,
+            endDate,
+            isActive: false,
+          })
+          .returning();
+        targetYear = createdYear;
+      }
+
+      const targetSems = [...allSems.filter((s) => s.academicYearId === targetYear!.id)];
+      const targetSecs = [...allSecs];
+      let createdSectionsCount = 0;
+      let createdVersionsCount = 0;
+      let clonedEntriesCount = 0;
+
+      for (const planned of plan.plannedSections) {
+        let sem = targetSems.find(
+          (s) => s.departmentId === planned.departmentId && s.number === planned.targetSemesterNumber,
+        );
+        if (!sem) {
+          const [newSem] = await db
+            .insert(semesters)
+            .values({
+              academicYearId: targetYear.id,
+              departmentId: planned.departmentId,
+              number: planned.targetSemesterNumber,
+              name: `Semester ${planned.targetSemesterNumber}`,
+              isActive: true,
+            })
+            .returning();
+          sem = newSem;
+          targetSems.push(newSem);
+        }
+
+        let targetSec = targetSecs.find(
+          (sec) =>
+            sec.departmentId === planned.departmentId &&
+            sec.semesterId === sem!.id &&
+            sec.name.toUpperCase() === planned.targetSectionName.toUpperCase(),
+        );
+        if (!targetSec) {
+          const [newSec] = await db
+            .insert(sections)
+            .values({
+              semesterId: sem.id,
+              departmentId: planned.departmentId,
+              name: planned.targetSectionName,
+              studentCount: planned.studentCount,
+              advisorName: planned.advisorName,
+              batchYear: planned.batchYear,
+            })
+            .returning();
+          targetSec = newSec;
+          targetSecs.push(newSec);
+          createdSectionsCount++;
+        }
+
+        if (cloneEntries && planned.sourceVersionId) {
+          const sourceEntries = allEntries.filter(
+            (e) => e.timetableVersionId === planned.sourceVersionId,
+          );
+          const [newVer] = await db
+            .insert(timetableVersions)
+            .values({
+              academicYearId: targetYear.id,
+              departmentId: planned.departmentId,
+              sectionId: targetSec.id,
+              versionNumber: 1,
+              title: `${planned.targetSectionName} — ${targetYear.name} ${targetYear.term} (Cloned Draft)`,
+              status: 'DRAFT',
+              qualityScore: 0,
+              conflictCount: plan.summary.capacityWarningCount,
+              hardConstraintsPassed: false,
+              parentVersionId: planned.sourceVersionId,
+              createdById: u.id,
+            })
+            .returning();
+          createdVersionsCount++;
+
+          if (sourceEntries.length > 0) {
+            await db.insert(timetableEntries).values(
+              sourceEntries.map((e) => ({
+                timetableVersionId: newVer.id,
+                dayOfWeek: e.dayOfWeek,
+                slotNumber: e.slotNumber,
+                durationSlots: e.durationSlots || 1,
+                subjectId: e.subjectId,
+                facultyId: e.facultyId,
+                classroomId: e.classroomId,
+                laboratoryId: e.laboratoryId,
+                entryType: e.entryType,
+                isLocked: false,
+                notes: e.notes ? `${e.notes} (Cloned from ${sourceYear.term})` : `Cloned from ${sourceYear.name} ${sourceYear.term}`,
+              })),
+            );
+            clonedEntriesCount += sourceEntries.length;
+          }
+        }
+      }
+
+      const refCode = `RLV-${targetYear.id}-${String(Date.now()).slice(-4)}`;
+      await recordAudit(req, 'SEMESTER_ROLLOVER_EXECUTED', 'academic_year', targetYear.id, {
+        refCode,
+        source: `${sourceYear.name} ${sourceYear.term}`,
+        target: `${targetYear.name} ${targetYear.term}`,
+        createdSectionsCount,
+        createdVersionsCount,
+        clonedEntriesCount,
+        carryOverDutyBalance,
+        advanceSemesterNumber,
+      });
+
+      res.status(201).json({
+        slip: {
+          refCode,
+          executedAt: new Date().toISOString(),
+          authorizedBy: u.fullName,
+          authorizedRole: u.roleName,
+          sourceTermLabel: `${sourceYear.name} · ${sourceYear.term}`,
+          targetTermLabel: `${targetYear.name} · ${targetYear.term}`,
+          advanceSemesterNumber,
+          carryOverDutyBalance,
+          createdSectionsCount,
+          createdVersionsCount,
+          clonedEntriesCount,
+          overloadedFacultyCount: plan.summary.overloadedFacultyCount,
+          capacityWarningCount: plan.summary.capacityWarningCount,
+          totalActiveCoverDuties: plan.summary.totalActiveCoverDuties,
+        },
+        targetAcademicYear: targetYear,
+        plan,
+      });
+    } catch (err) {
+      console.error('Rollover execution failed:', err);
+      res.status(500).json({ error: 'Unable to execute semester rollover.' });
+    }
+  },
+);
+
+
